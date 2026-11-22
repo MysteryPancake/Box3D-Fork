@@ -2356,6 +2356,7 @@ void b3Solve( b3World* world, b3StepContext* stepContext )
 					event.approachSpeed = threshold;
 
 					bool found = false;
+					float totalImpulse = 0.0f;
 					int triangleIndex = 0;
 					int manifoldCount = contact->manifoldCount;
 					for ( int i = 0; i < manifoldCount; ++i )
@@ -2366,6 +2367,10 @@ void b3Solve( b3World* world, b3StepContext* stepContext )
 						{
 							b3ManifoldPoint* mp = manifold->points + p;
 							float approachSpeed = -mp->normalVelocity;
+							if ( mp->totalNormalImpulse > 0.0f )
+							{
+								totalImpulse += mp->totalNormalImpulse;
+							}
 
 							// Need to check total impulse because the point may be speculative and not colliding
 							if ( approachSpeed > event.approachSpeed && mp->totalNormalImpulse > 0.0f )
@@ -2381,6 +2386,7 @@ void b3Solve( b3World* world, b3StepContext* stepContext )
 
 					if ( found == true )
 					{
+						event.normalImpulse = totalImpulse;
 						event.shapeIdA = (b3ShapeId){ shapeA->id + 1, worldId, shapeA->generation };
 						event.shapeIdB = (b3ShapeId){ shapeB->id + 1, worldId, shapeB->generation };
 
