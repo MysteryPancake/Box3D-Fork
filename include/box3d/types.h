@@ -1270,11 +1270,6 @@ typedef struct b3ContactHitEvent
 	/// The speed the shapes are approaching. Always positive. Typically in meters per second.
 	float approachSpeed;
 
-	/// The total normal impulse of the whole contact over the step, summed over every manifold point
-	/// that carried impulse. Not only the hit point: a resting contact has no hit event, so this is
-	/// the impulse of a contact that was approaching faster than the hit threshold. In newton seconds.
-	float normalImpulse;
-
 	/// User material on shape A
 	uint64_t userMaterialIdA;
 

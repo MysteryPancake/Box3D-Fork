@@ -140,10 +140,6 @@ for the wide ones) set a bit in a per-worker `impulseEventBitSet` for each conta
 world flag is on), `b3SolverStep` clears the bit sets with the hit ones, ORs the workers' sets together after the hit
 events and walks the bits to build the events. Off, the only cost is the flag test in the store loops.
 
-## Impulse in hit events (`include/box3d/types.h`, `src/solver.c`)
-
-`b3ContactHitEvent::normalImpulse` is the total normal impulse of the whole contact over the step: the sum of `totalNormalImpulse` of every manifold point that carried impulse, not only the hit point. It is filled where the event is built (`b3SolverStep`, after the store-impulse functions have copied each point's total into the manifold). An event is only made for a contact whose fastest point approaches faster than `hitEventThreshold` and carries impulse, so a body resting on something has none: the weight it reports as contact impulse every step never appears here. An application that wants the impulse of impacts, apart from resting load, sums the events of a body. Nothing else changes.
-
 ## Mesh contact triangle cache with a moving mesh (`src/mesh_contact.c`)
 
 **Problem.** `b3RefreshCache` keeps the triangles near the dynamic shape in `b3MeshContact::triangleCache`, queried
