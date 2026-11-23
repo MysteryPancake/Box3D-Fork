@@ -1823,6 +1823,24 @@ b3ContactEvents b3World_GetContactEvents( b3WorldId worldId )
 	return events;
 }
 
+void b3World_BeginBulkCreate( b3WorldId worldId )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world != NULL )
+	{
+		b3BroadPhase_BeginBulk( &world->broadPhase );
+	}
+}
+
+void b3World_EndBulkCreate( b3WorldId worldId )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world != NULL )
+	{
+		b3BroadPhase_EndBulk( &world->broadPhase );
+	}
+}
+
 void b3World_EnableContactImpulseEvents( b3WorldId worldId, bool flag )
 {
 	b3World* world = b3GetUnlockedWorldFromId( worldId );

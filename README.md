@@ -14,6 +14,7 @@ Forked to add some features and bug fixes for [Houdini Box3D](https://github.com
 - `B3_GRAPH_COLOR_COUNT` is raised from 24 to 32 so dense joint networks overflow less.
 - A triangle mesh on a moving kinematic body collides with dynamic bodies it was not already touching. The mesh contact's triangle cache kept its query bounds in world space and skipped the query while the dynamic shape stayed inside them, so it never saw the mesh move.
 - `b3Body_SetType` on a body with a compound or height field shape no longer leaves the world locked. The call is still refused, and the world stays usable.
+- `b3World_BeginBulkCreate` / `b3World_EndBulkCreate`: the broad-phase proxies of the bodies created between the two calls are put in their trees in one build at the end, instead of one insertion each. Creating a large world is faster and its tree is better built.
 
 Notes for agents working in this repository are in [CLAUDE.md](CLAUDE.md).
 

@@ -172,3 +172,28 @@ same-type return above it. The other `world->locked = true` sites in `body.c` we
 
 **Tests.** None in this repo. Upstream's report has a repro: refuse the type change of a static compound body, then step
 a free-falling ball.
+
+## Bulk body creation (`include/box3d/box3d.h`, `src/broad_phase.c`, `src/dynamic_tree.c`)
+
+**Problem.** Creating a shape inserts its proxy in the broad-phase tree (`b3DynamicTree` insertion with sibling search and
+rotations). Measured in a world of 100k boxes, that insertion was about 85% of `b3CreateShapeInternal` (1.1 to 1.25 us a
+shape, growing slowly with the tree); array growth, the hull database and the shape bounds were about 3% each.
+
+**Fix.** `b3World_BeginBulkCreate` sets `b3BroadPhase::bulk`. While it is set, `b3BroadPhase_CreateProxy` allocates the
+proxy (id, category bits, user data) and keeps its leaf node in `b3BroadPhase::pending[type]` instead of inserting it
+(`b3DynamicTree_CreateDeferredProxy`). `b3World_EndBulkCreate` clears the flag and calls `b3DynamicTree_InsertPending` for
+each tree: it makes room for 2n nodes and runs the rebuild (`b3RebuildWithLeaves`, which `b3DynamicTree_Rebuild` now calls
+with no extra leaves) as a full build over the existing leaves plus the pending ones. The moved flags are those the
+insertions would have set, so the first step finds the same pairs. Any `b3BroadPhase_MoveProxy` or
+`b3BroadPhase_DestroyProxy` first puts the pending leaves in, so a body made and destroyed inside the bulk is safe.
+
+**Not allowed meanwhile.** Queries, ray casts and steps read the trees: do not call them between the two calls.
+`world_snapshot.c` saves the trees member by member, so the pending state is not part of a snapshot; do not save one
+inside a bulk.
+
+**Result.** 20k boxes: the first step (build and step) 69.6 -> 52.4 ms; 100k boxes: 361 -> 228 ms. Positions after the
+step are identical, and later steps are a little faster (9.7 -> 8.5 ms at 20k) because the built tree is better than an
+inserted one.
+
+**Tests.** None in this repo. The Houdini repo's `tests/physics_bodies.cpp` (`bulk_create`) compares 1500 boxes made one
+by one and in a bulk, with a body destroyed inside it.

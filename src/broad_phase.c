@@ -49,6 +49,11 @@ void b3DestroyBroadPhase( b3BroadPhase* bp )
 	b3DestroySet( &bp->pairSet );
 	b3DestroySet( &bp->jointPairSet );
 
+	for ( int i = 0; i < b3_bodyTypeCount; ++i )
+	{
+		b3Free( bp->pending[i].leaves, bp->pending[i].capacity * sizeof( b3TreeNode ) );
+	}
+
 	memset( bp, 0, sizeof( b3BroadPhase ) );
 }
 
@@ -59,13 +64,45 @@ int b3BroadPhase_CreateProxy( b3BroadPhase* bp, b3BodyType proxyType, b3AABB aab
 
 	bool mark = ( proxyType != b3_staticBody || forcePairCreation );
 
-	int proxyId = b3CreateTreeProxyInternal( bp->trees + proxyType, aabb, categoryBits, shapeIndex, mark );
+	int proxyId;
+	if ( bp->bulk )
+	{
+		proxyId = b3DynamicTree_CreateDeferredProxy( bp->trees + proxyType, aabb, categoryBits, shapeIndex, mark,
+													 bp->pending + proxyType );
+	}
+	else
+	{
+		proxyId = b3CreateTreeProxyInternal( bp->trees + proxyType, aabb, categoryBits, shapeIndex, mark );
+	}
 	int proxyKey = B3_PROXY_KEY( proxyId, proxyType );
 	return proxyKey;
 }
 
+// Puts the proxies made in bulk in their trees.
+static void b3FlushBulk( b3BroadPhase* bp )
+{
+	for ( int i = 0; i < b3_bodyTypeCount; ++i )
+	{
+		b3DynamicTree_InsertPending( bp->trees + i, bp->pending + i );
+	}
+}
+
+void b3BroadPhase_BeginBulk( b3BroadPhase* bp )
+{
+	bp->bulk = true;
+}
+
+void b3BroadPhase_EndBulk( b3BroadPhase* bp )
+{
+	bp->bulk = false;
+	b3FlushBulk( bp );
+}
+
 void b3BroadPhase_DestroyProxy( b3BroadPhase* bp, int proxyKey )
 {
+	// A proxy still waiting for its node has none to remove: put them all in first
+	b3FlushBulk( bp );
+
 	b3BodyType proxyType = B3_PROXY_TYPE( proxyKey );
 	int proxyId = B3_PROXY_ID( proxyKey );
 
@@ -75,6 +112,8 @@ void b3BroadPhase_DestroyProxy( b3BroadPhase* bp, int proxyKey )
 
 void b3BroadPhase_MoveProxy( b3BroadPhase* bp, int proxyKey, b3AABB aabb )
 {
+	b3FlushBulk( bp );
+
 	b3BodyType proxyType = B3_PROXY_TYPE( proxyKey );
 	int proxyId = B3_PROXY_ID( proxyKey );
 

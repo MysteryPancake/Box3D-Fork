@@ -80,6 +80,11 @@ B3_API b3ContactEvents b3World_GetContactEvents( b3WorldId worldId );
 /// events are available after each step, with the other contact events.
 B3_API void b3World_EnableContactImpulseEvents( b3WorldId worldId, bool flag );
 
+/// Bodies created between these two calls get their broad-phase proxies in one build at the end instead of one
+/// insertion each. Meanwhile nothing may query the world; moving or destroying a proxy puts them in first.
+B3_API void b3World_BeginBulkCreate( b3WorldId worldId );
+B3_API void b3World_EndBulkCreate( b3WorldId worldId );
+
 /// Get the joint events for the current time step. The event data is transient. Do not store a
 /// reference to this data.
 B3_API b3JointEvents b3World_GetJointEvents( b3WorldId worldId );
