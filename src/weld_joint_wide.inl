@@ -238,6 +238,10 @@ typedef struct b3WeldLanes
 	b3Vec3Lanes linearImpulse;
 	b3Vec3Lanes angularImpulse;
 
+	// The impulse over the step so far, the sum of each substep's final impulse. Only used by groups.
+	b3Vec3Lanes stepLinearImpulse;
+	b3Vec3Lanes stepAngularImpulse;
+
 	float fixedRotation[B3_SIMD_WIDTH];
 	float linearHertz[B3_SIMD_WIDTH];
 	float angularHertz[B3_SIMD_WIDTH];
@@ -527,6 +531,8 @@ void B3_WIDE( b3PrepareWeldGroup )( void* groups, int group, const b3WeldPrepare
 			angularDamping[k] = lane->angularDampingRatio;
 			b3SetLaneV( &g->linearImpulse, k, enableWarmStarting ? lane->linearImpulse : b3Vec3_zero );
 			b3SetLaneV( &g->angularImpulse, k, enableWarmStarting ? lane->angularImpulse : b3Vec3_zero );
+			b3SetLaneV( &g->stepLinearImpulse, k, b3Vec3_zero );
+			b3SetLaneV( &g->stepAngularImpulse, k, b3Vec3_zero );
 			g->hasThreshold[k] = lane->hasThreshold ? 1.0f : 0.0f;
 		}
 		else
@@ -555,6 +561,8 @@ void B3_WIDE( b3PrepareWeldGroup )( void* groups, int group, const b3WeldPrepare
 			angularDamping[k] = 0.0f;
 			b3SetLaneV( &g->linearImpulse, k, b3Vec3_zero );
 			b3SetLaneV( &g->angularImpulse, k, b3Vec3_zero );
+			b3SetLaneV( &g->stepLinearImpulse, k, b3Vec3_zero );
+			b3SetLaneV( &g->stepAngularImpulse, k, b3Vec3_zero );
 			g->hasThreshold[k] = 0.0f;
 		}
 	}
@@ -661,6 +669,20 @@ void B3_WIDE( b3SolveWeldGroups )( void* groups, b3JointSim* joints, int jointCo
 		b3WeldLanes* lanes = data + g;
 		b3SolveWeldLanes( lanes, context, useBias );
 
+		// After the relax of a substep the impulse is final: add it to the step's total
+		if ( useBias == false )
+		{
+			for ( int k = 0; k < B3_SIMD_WIDTH; ++k )
+			{
+				lanes->stepLinearImpulse.x[k] += lanes->linearImpulse.x[k];
+				lanes->stepLinearImpulse.y[k] += lanes->linearImpulse.y[k];
+				lanes->stepLinearImpulse.z[k] += lanes->linearImpulse.z[k];
+				lanes->stepAngularImpulse.x[k] += lanes->angularImpulse.x[k];
+				lanes->stepAngularImpulse.y[k] += lanes->angularImpulse.y[k];
+				lanes->stepAngularImpulse.z[k] += lanes->angularImpulse.z[k];
+			}
+		}
+
 		if ( useBias && b3AnyTrueW( b3GreaterThanW( b3LoadW( lanes->hasThreshold ), b3ZeroW() ) ) )
 		{
 			int base = ( startGroup + g ) * B3_SIMD_WIDTH;
@@ -688,6 +710,8 @@ void B3_WIDE( b3StoreWeldGroups )( void* groups, b3JointSim* joints, int jointCo
 			b3WeldJoint* joint = &joints[base + k].weldJoint;
 			joint->linearImpulse = b3GetLaneV( &lanes->linearImpulse, k );
 			joint->angularImpulse = b3GetLaneV( &lanes->angularImpulse, k );
+			joint->stepLinearImpulse = b3GetLaneV( &lanes->stepLinearImpulse, k );
+			joint->stepAngularImpulse = b3GetLaneV( &lanes->stepAngularImpulse, k );
 		}
 	}
 }

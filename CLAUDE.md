@@ -82,6 +82,11 @@ The overflow color stays scalar.
   `b3_graphWeldBlock` blocks counted in groups. 
   Force and torque thresholds are checked from the group solve (`b3CheckJointThresholds`, shared with the scalar path).
 
+**Step impulse.** Each weld joint adds its final impulse of every substep (after the relax) to `stepLinearImpulse` /
+`stepAngularImpulse` (`b3AccumulateJointImpulse` in `joint.c` for the scalar, batch and overflow paths, lane arrays in
+`b3WeldLanes` / the group constraint for the wide path, written back by the store stage); the prepare stage zeroes them.
+`b3Joint_GetConstraintImpulse` returns them for a weld joint.
+
 **Why groups.** The wide maths alone gave about 3x on solve, but warm start was bound by memory traffic through the large
 `b3JointSim` structs. Groups cut the per-joint data from the union-sized sim to one contiguous array.
 

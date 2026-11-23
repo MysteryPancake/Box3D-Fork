@@ -1382,6 +1382,31 @@ b3Vec3 b3Joint_GetConstraintTorque( b3JointId jointId )
 	return b3GetJointConstraintTorque( world, joint );
 }
 
+void b3AccumulateJointImpulse( b3JointSim* joint )
+{
+	if ( joint->type == b3_weldJoint )
+	{
+		b3WeldJoint* weld = &joint->weldJoint;
+		weld->stepLinearImpulse = b3Add( weld->stepLinearImpulse, weld->linearImpulse );
+		weld->stepAngularImpulse = b3Add( weld->stepAngularImpulse, weld->angularImpulse );
+	}
+}
+
+void b3Joint_GetConstraintImpulse( b3JointId jointId, b3Vec3* linear, b3Vec3* angular )
+{
+	b3World* world = b3GetWorld( jointId.world0 );
+	b3Joint* joint = b3GetJointFullId( world, jointId );
+	b3JointSim* base = b3GetJointSim( world, joint );
+
+	*linear = b3Vec3_zero;
+	*angular = b3Vec3_zero;
+	if ( base->type == b3_weldJoint )
+	{
+		*linear = base->weldJoint.stepLinearImpulse;
+		*angular = base->weldJoint.stepAngularImpulse;
+	}
+}
+
 float b3Joint_GetLinearSeparation( b3JointId jointId )
 {
 	b3World* world = b3GetWorld( jointId.world0 );
@@ -2088,6 +2113,10 @@ void b3SolveJoints_Overflow( b3StepContext* context, bool useBias )
 	{
 		b3JointSim* joint = joints + i;
 		b3SolveJoint( joint, context, useBias );
+		if ( useBias == false )
+		{
+			b3AccumulateJointImpulse( joint );
+		}
 	}
 
 	b3TracyCZoneEnd( solve_joints );

@@ -286,6 +286,11 @@ typedef struct b3WeldJoint
 	b3Vec3 linearImpulse;
 	b3Vec3 angularImpulse;
 
+	// The impulse applied over the whole step: the sum of each substep's final impulse (after relax).
+	// linearImpulse alone is the last substep's.
+	b3Vec3 stepLinearImpulse;
+	b3Vec3 stepAngularImpulse;
+
 	int indexA;
 	int indexB;
 	b3Transform frameA;
@@ -396,6 +401,9 @@ void b3SolveJoint( b3JointSim* joint, b3StepContext* context, bool useBias );
 int b3GetWeldJointBatchWidth( b3StepContext* context );
 void b3WarmStartWeldJoints_Wide( b3JointSim* const* joints, int count, b3StepContext* context );
 void b3SolveWeldJoints_Wide( b3JointSim* const* joints, int count, b3StepContext* context, bool useBias );
+
+// Adds a weld joint's impulse after a substep's relax to its step total; other joints are left alone.
+void b3AccumulateJointImpulse( b3JointSim* joint );
 void b3WarmStartWeldJointsW4( b3JointSim* const* joints, int count, b3StepContext* context );
 void b3SolveWeldJointsW4( b3JointSim* const* joints, int count, b3StepContext* context, bool useBias );
 void b3WarmStartWeldJointsW8( b3JointSim* const* joints, int count, b3StepContext* context );

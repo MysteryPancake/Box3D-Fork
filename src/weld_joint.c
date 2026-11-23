@@ -88,6 +88,9 @@ void b3PrepareWeldJoint( b3JointSim* base, b3StepContext* context )
 
 	b3World* world = context->world;
 
+	base->weldJoint.stepLinearImpulse = b3Vec3_zero;
+	base->weldJoint.stepAngularImpulse = b3Vec3_zero;
+
 	b3Body* bodyA = b3Array_Get( world->bodies, base->bodyIdA  );
 	b3Body* bodyB = b3Array_Get( world->bodies, base->bodyIdB  );
 

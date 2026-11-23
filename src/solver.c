@@ -413,6 +413,13 @@ static void b3SolveJointsTask( b3SolverBlock block, b3StepContext* context, bool
 						b3CheckJointThresholds( batch[k], context, jointStateBitSet );
 					}
 				}
+				else
+				{
+					for ( int k = 0; k < batchCount; ++k )
+					{
+						b3AccumulateJointImpulse( batch[k] );
+					}
+				}
 				batchCount = 0;
 			}
 		}
@@ -422,6 +429,10 @@ static void b3SolveJointsTask( b3SolverBlock block, b3StepContext* context, bool
 			if ( useBias )
 			{
 				b3CheckJointThresholds( joint, context, jointStateBitSet );
+			}
+			else
+			{
+				b3AccumulateJointImpulse( joint );
 			}
 		}
 	}
@@ -441,6 +452,13 @@ static void b3SolveJointsTask( b3SolverBlock block, b3StepContext* context, bool
 		for ( int k = 0; k < batchCount; ++k )
 		{
 			b3CheckJointThresholds( batch[k], context, jointStateBitSet );
+		}
+	}
+	else
+	{
+		for ( int k = 0; k < batchCount; ++k )
+		{
+			b3AccumulateJointImpulse( batch[k] );
 		}
 	}
 

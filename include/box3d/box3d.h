@@ -1187,6 +1187,11 @@ B3_API b3Vec3 b3Joint_GetConstraintForce( b3JointId jointId );
 /// Get the current constraint torque for this joint
 B3_API b3Vec3 b3Joint_GetConstraintTorque( b3JointId jointId );
 
+/// Get the impulse (N*s) and angular impulse (N*m*s) a weld joint applied over the last step: the sum over all
+/// its substeps. The constraint force and torque are the last substep's alone, which misses what an impact in an
+/// earlier substep did. Zero for the other joint types.
+B3_API void b3Joint_GetConstraintImpulse( b3JointId jointId, b3Vec3* linear, b3Vec3* angular );
+
 /// Get the current linear separation error for this joint. Does not consider admissible movement.
 /// Usually in meters.
 B3_API float b3Joint_GetLinearSeparation( b3JointId jointId );
