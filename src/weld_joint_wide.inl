@@ -601,6 +601,17 @@ void B3_WIDE( b3PrepareWeldGroup )( void* groups, int group, const b3WeldPrepare
 		b3StoreW( g->angularMass.czz, b3BlendW( zero, b3MulW( invDet, czz ), valid ) );
 
 		b3StoreW( g->fixedRotation, b3BlendW( zero, one, b3LessThanW( det, threshold ) ) );
+
+		// A body that cannot rotate needs no angular impulse, so none may linger for warm starting
+		for ( int k = 0; k < B3_SIMD_WIDTH; ++k )
+		{
+			if ( g->fixedRotation[k] > 0.0f )
+			{
+				g->angularImpulse.x[k] = 0.0f;
+				g->angularImpulse.y[k] = 0.0f;
+				g->angularImpulse.z[k] = 0.0f;
+			}
+		}
 	}
 
 	// Joint frames with world space rotation, relative to the center of mass

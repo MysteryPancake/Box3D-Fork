@@ -98,6 +98,9 @@ are only read: their prepared fields (`frameA`, `angularMass`, `indexA`, ...) ar
 a weld in a pure weld color. A prepare block prepares the groups whose first joint it holds, so a group that straddles
 two blocks is prepared once, by the earlier block. Lanes past the end of a color use body index 0.
 
+A lane whose bodies cannot rotate (`fixedRotation`) has its angular impulse cleared in the prepare, as the scalar
+`b3PrepareWeldJoint` does, so none lingers for warm starting.
+
 **Not done.** Other joint types (spherical, revolute, prismatic, motor, distance, wheel, parallel, pogo, mover) are
 scalar. Mixed colors use batches, which still gather, and their prepare is scalar.
 
@@ -135,7 +138,7 @@ center plus `anchorA`, world space), the normal (A to B), the impulse and `awake
 set when the event was made, which is before islands fall asleep, so a body that sleeps this step is still awake
 here; a static body never is).
 
-It follows the hit event path. The two store-impulse functions (`b3StoreImpulses` for overflow contacts, `b3StoreImpulsesW`
+It follows the hit event path. The two store-impulse functions (`b3StoreImpulses_Overflow` for overflow contacts, `b3StoreImpulsesW`
 for the wide ones) set a bit in a per-worker `impulseEventBitSet` for each contact that carries impulse (only while the
 world flag is on), `b3SolverStep` clears the bit sets with the hit ones, ORs the workers' sets together after the hit
 events and walks the bits to build the events. Off, the only cost is the flag test in the store loops.
