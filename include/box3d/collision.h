@@ -399,6 +399,37 @@ B3_API b3MeshData* b3CreatePlatformMesh( b3Vec3 center, float height, float topW
 /// Create a generic mesh.
 B3_API b3MeshData* b3CreateMesh( const b3MeshDef* def, int* degenerateTriangleIndices, int degenerateCapacity );
 
+/// The adjacency of a mesh's triangles, opaque. See b3CreateMeshTopology.
+typedef struct b3MeshTopology b3MeshTopology;
+
+/// Create a mesh from another one and new vertex positions, keeping its tree layout, triangle order and materials. Only
+/// the bounds and the edge data are computed again, so this is faster than b3CreateMesh for a deforming mesh.
+/// @param mesh the mesh to start from. It is not changed.
+/// @param vertices the new positions, in the order of the mesh's vertices (welding changes that order)
+/// @param vertexCount must be the mesh's vertex count
+/// @param skippedIndices three vertex indices for each degenerate triangle b3CreateMesh reported, which the mesh does not
+/// hold. May be NULL if there are none.
+/// @param skippedCount the number of those triangles, must be the mesh's degenerateCount
+/// @param maxTreeCost the tree cost that is too much, see b3GetMeshTreeCost
+/// @param topology the triangles' adjacency from b3CreateMeshTopology, of this mesh or of any mesh this one was refit
+/// from or to. May be NULL: it is then found again, which is about a quarter of the refit.
+/// @return NULL if a triangle of the mesh is degenerate now, a skipped one no longer is, the bounds are not sane, the
+/// tree cost is above maxTreeCost or the topology has other counts. Use b3CreateMesh then.
+B3_API b3MeshData* b3RefitMesh( const b3MeshData* mesh, const b3Vec3* vertices, int vertexCount, const int32_t* skippedIndices,
+								int skippedCount, float maxTreeCost, const b3MeshTopology* topology );
+
+/// Find which triangles of a mesh share each edge and which triangles touch each vertex. This depends on the triangles
+/// alone, which b3RefitMesh keeps, so one topology serves a whole chain of refits. Destroy it with
+/// b3DestroyMeshTopology.
+B3_API b3MeshTopology* b3CreateMeshTopology( const b3MeshData* mesh );
+
+/// Destroy a mesh topology. NULL is ignored.
+B3_API void b3DestroyMeshTopology( b3MeshTopology* topology );
+
+/// Get the surface area of the tree's node bounds relative to the surface area of the triangles. A tree that is refit
+/// to a shape it was not built for has a higher cost, and slower queries.
+B3_API float b3GetMeshTreeCost( const b3MeshData* mesh );
+
 /// Destroy a mesh.
 B3_API void b3DestroyMesh( b3MeshData* mesh );
 

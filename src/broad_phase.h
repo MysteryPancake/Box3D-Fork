@@ -34,6 +34,15 @@ typedef struct b3BroadPhase
 	// Tracks shape pairs that have a b3Contact
 	// todo pairSet can grow quite large on the first time step and remain large
 	b3HashSet pairSet;
+
+	// Body pairs joined by at least one joint that has collideConnected false. Shape pairs that fail the
+	// joint test never get a contact, so they are tested again every time either shape moves. This makes
+	// that test one hash lookup instead of a walk of a body's joint list.
+	b3HashSet jointPairSet;
+
+	// Bulk creation (b3BroadPhase_BeginBulk): the proxies made meanwhile are not in their tree until the end.
+	bool bulk;
+	b3PendingLeaves pending[b3_bodyTypeCount];
 } b3BroadPhase;
 
 void b3CreateBroadPhase( b3BroadPhase* bp, const b3Capacity* capacity );
@@ -42,6 +51,9 @@ void b3DestroyBroadPhase( b3BroadPhase* bp );
 int b3BroadPhase_CreateProxy( b3BroadPhase* bp, b3BodyType proxyType, b3AABB aabb, uint64_t categoryBits, int shapeIndex,
 							  bool forcePairCreation );
 void b3BroadPhase_DestroyProxy( b3BroadPhase* bp, int proxyKey );
+
+void b3BroadPhase_BeginBulk( b3BroadPhase* bp );
+void b3BroadPhase_EndBulk( b3BroadPhase* bp );
 
 void b3BroadPhase_MoveProxy( b3BroadPhase* bp, int proxyKey, b3AABB aabb );
 

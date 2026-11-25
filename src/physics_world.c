@@ -30,13 +30,46 @@
 #include <float.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert( B3_MAX_WORLDS > 0, "must be 1 or more" );
 _Static_assert( B3_MAX_WORLDS < UINT16_MAX, "B3_MAX_WORLDS limit exceeded" );
-b3World b3_worlds[B3_MAX_WORLDS];
+
+// Worlds live in pages of B3_WORLD_PAGE_SIZE, allocated zeroed the first time a slot in them is needed and never freed
+// or moved, so a world pointer stays valid while other worlds are created. Like a static array they are outside the
+// user allocator and b3GetByteCount.
+// box3d.natvis indexes the pages with the page size as a literal: keep it in step with this.
+#define B3_WORLD_PAGE_SHIFT 6
+#define B3_WORLD_PAGE_SIZE ( 1 << B3_WORLD_PAGE_SHIFT )
+#define B3_WORLD_PAGE_MASK ( B3_WORLD_PAGE_SIZE - 1 )
+#define B3_WORLD_PAGE_COUNT ( ( B3_MAX_WORLDS + B3_WORLD_PAGE_MASK ) >> B3_WORLD_PAGE_SHIFT )
+b3World* b3_worldPages[B3_WORLD_PAGE_COUNT];
+static int b3_worldSlotCount; // slots in allocated pages, at most B3_MAX_WORLDS
+// Free slots in allocated pages, a stack so creating a world does not scan the slots
+static uint16_t b3_freeWorlds[B3_MAX_WORLDS];
+static int b3_freeWorldCount;
 b3AtomicInt b3_worldCount;
 int b3_maxWorldCount;
+
+// The slot of a world index whose page is allocated
+static inline b3World* b3WorldSlot( int index )
+{
+	B3_ASSERT( 0 <= index && index < B3_MAX_WORLDS && b3_worldPages[index >> B3_WORLD_PAGE_SHIFT] != NULL );
+	return b3_worldPages[index >> B3_WORLD_PAGE_SHIFT] + ( index & B3_WORLD_PAGE_MASK );
+}
+
+// The slot of any world index, or NULL when it is out of range or its page was never allocated
+static inline b3World* b3TryGetWorldSlot( int index )
+{
+	if ( index < 0 || B3_MAX_WORLDS <= index )
+	{
+		return NULL;
+	}
+
+	b3World* page = b3_worldPages[index >> B3_WORLD_PAGE_SHIFT];
+	return page != NULL ? page + ( index & B3_WORLD_PAGE_MASK ) : NULL;
+}
 
 const b3HullData* b3AddHullToDatabase( b3World* world, const b3HullData* src )
 {
@@ -95,7 +128,7 @@ void b3RemoveHullFromDatabase( b3World* world, const b3HullData* data )
 b3World* b3GetUnlockedWorldFromId( b3WorldId id )
 {
 	B3_ASSERT( 1 <= id.index1 && id.index1 <= B3_MAX_WORLDS );
-	b3World* world = b3_worlds + ( id.index1 - 1 );
+	b3World* world = b3WorldSlot( id.index1 - 1 );
 	B3_ASSERT( id.index1 == world->worldId + 1 );
 	B3_ASSERT( id.generation == world->generation );
 
@@ -111,7 +144,7 @@ b3World* b3GetUnlockedWorldFromId( b3WorldId id )
 b3World* b3GetWorldFromId( b3WorldId id )
 {
 	B3_ASSERT( 1 <= id.index1 && id.index1 <= B3_MAX_WORLDS );
-	b3World* world = b3_worlds + ( id.index1 - 1 );
+	b3World* world = b3WorldSlot( id.index1 - 1 );
 	B3_ASSERT( id.index1 == world->worldId + 1 );
 	B3_ASSERT( id.generation == world->generation );
 	return world;
@@ -120,7 +153,7 @@ b3World* b3GetWorldFromId( b3WorldId id )
 b3World* b3GetWorld( int index )
 {
 	B3_ASSERT( 0 <= index && index < B3_MAX_WORLDS );
-	b3World* world = b3_worlds + index;
+	b3World* world = b3WorldSlot( index );
 	B3_ASSERT( world->worldId == index );
 	return world;
 }
@@ -128,7 +161,7 @@ b3World* b3GetWorld( int index )
 b3World* b3GetUnlockedWorld( int index )
 {
 	B3_ASSERT( 0 <= index && index < B3_MAX_WORLDS );
-	b3World* world = b3_worlds + index;
+	b3World* world = b3WorldSlot( index );
 	B3_ASSERT( world->worldId == index );
 	if ( world->locked )
 	{
@@ -180,6 +213,8 @@ static void b3CreateWorkerContexts( b3World* world )
 		world->taskContexts.data[i].contactStateBitSet = b3CreateBitSet( 1024 );
 		world->taskContexts.data[i].hitEventBitSet = b3CreateBitSet( 1024 );
 		world->taskContexts.data[i].hasHitEvents = false;
+		world->taskContexts.data[i].impulseEventBitSet = b3CreateBitSet( 1024 );
+		world->taskContexts.data[i].hasImpulseEvents = false;
 		world->taskContexts.data[i].jointStateBitSet = b3CreateBitSet( 1024 );
 		world->taskContexts.data[i].awakeIslandBitSet = b3CreateBitSet( 256 );
 		world->taskContexts.data[i].splitIslandId = B3_NULL_INDEX;
@@ -197,6 +232,7 @@ static void b3DestroyWorkerContexts( b3World* world )
 		b3Array_Destroy( world->taskContexts.data[i].pairKeys );
 		b3DestroyBitSet( &world->taskContexts.data[i].contactStateBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].hitEventBitSet );
+		b3DestroyBitSet( &world->taskContexts.data[i].impulseEventBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].jointStateBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].awakeIslandBitSet );
 
@@ -224,13 +260,31 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 	B3_ASSERT( B3_MESH_REST_OFFSET < B3_SPECULATIVE_DISTANCE );
 
 	int worldId = B3_NULL_INDEX;
-	for ( int i = 0; i < B3_MAX_WORLDS; ++i )
+	if ( b3_freeWorldCount > 0 )
 	{
-		if ( b3_worlds[i].inUse == false )
+		worldId = b3_freeWorlds[--b3_freeWorldCount];
+	}
+	else if ( b3_worldSlotCount < B3_MAX_WORLDS )
+	{
+		// Every allocated slot is in use: add a page. Its pointer is stored before any id in it is handed out.
+		b3World* page = calloc( B3_WORLD_PAGE_SIZE, sizeof( b3World ) );
+		if ( page == NULL )
 		{
-			worldId = i;
-			break;
+			b3Log( "out of memory allocating a page of worlds" );
+			B3_ASSERT( false );
+			return (b3WorldId){ 0 };
 		}
+
+		worldId = b3_worldSlotCount;
+		b3_worldPages[worldId >> B3_WORLD_PAGE_SHIFT] = page;
+		int slotEnd = b3MinInt( worldId + B3_WORLD_PAGE_SIZE, B3_MAX_WORLDS );
+
+		// The page's other slots go on the free stack, lowest on top
+		for ( int i = slotEnd - 1; i > worldId; --i )
+		{
+			b3_freeWorlds[b3_freeWorldCount++] = (uint16_t)i;
+		}
+		b3_worldSlotCount = slotEnd;
 	}
 
 	if ( worldId == B3_NULL_INDEX )
@@ -249,7 +303,8 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 
 	b3InitializeContactRegisters();
 
-	b3World* world = b3_worlds + worldId;
+	b3World* world = b3WorldSlot( worldId );
+	B3_ASSERT( world->inUse == false );
 	uint16_t revision = world->generation;
 
 	memset( world, 0, sizeof( b3World ) );
@@ -331,6 +386,8 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 	b3Array_Reserve( world->contactEndEvents[0], 4 );
 	b3Array_Reserve( world->contactEndEvents[1], 4 );
 	b3Array_Reserve( world->contactHitEvents, 4 );
+	b3Array_Reserve( world->contactImpulseEvents, 4 );
+	world->enableContactImpulseEvents = false;
 	b3Array_Reserve( world->jointEvents, 4 );
 	world->endEventArrayIndex = 0;
 
@@ -427,13 +484,21 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 
 void b3DestroyWorld( b3WorldId worldId )
 {
-	b3AtomicFetchAddInt( &b3_worldCount, -1 );
+	// A stale id or a second destroy must not free the slot again
+	b3World* slot = b3TryGetWorldSlot( worldId.index1 - 1 );
+	if ( slot == NULL || slot->inUse == false || slot->generation != worldId.generation )
+	{
+		B3_ASSERT( false );
+		return;
+	}
 
 	b3World* world = b3GetUnlockedWorldFromId( worldId );
 	if ( world == NULL )
 	{
 		return;
 	}
+
+	b3AtomicFetchAddInt( &b3_worldCount, -1 );
 
 	world->locked = true;
 
@@ -470,6 +535,7 @@ void b3DestroyWorld( b3WorldId worldId )
 	b3Array_Destroy( world->contactEndEvents[0] );
 	b3Array_Destroy( world->contactEndEvents[1] );
 	b3Array_Destroy( world->contactHitEvents );
+	b3Array_Destroy( world->contactImpulseEvents );
 	b3Array_Destroy( world->jointEvents );
 
 	int sensorCount = world->sensors.count;
@@ -564,6 +630,8 @@ void b3DestroyWorld( b3WorldId worldId )
 	uint16_t generation = world->generation;
 	memset( world, 0, sizeof( b3World ) );
 	world->generation = generation + 1;
+
+	b3_freeWorlds[b3_freeWorldCount++] = (uint16_t)( worldId.index1 - 1 );
 
 	// b3Log( "Destroyed world %d", worldId.index1 - 1 );
 }
@@ -1331,6 +1399,7 @@ static b3TaskBatch b3StartStep( b3World* world, b3WorldId worldId, float timeSte
 	b3Array_Clear( world->sensorBeginEvents );
 	b3Array_Clear( world->contactBeginEvents );
 	b3Array_Clear( world->contactHitEvents );
+	b3Array_Clear( world->contactImpulseEvents );
 	b3Array_Clear( world->jointEvents );
 
 	world->profile = (b3Profile){ 0 };
@@ -2184,9 +2253,40 @@ b3ContactEvents b3World_GetContactEvents( b3WorldId worldId )
 		.beginCount = beginCount,
 		.endCount = endCount,
 		.hitCount = hitCount,
+		.impulseEvents = world->contactImpulseEvents.data,
+		.impulseCount = world->contactImpulseEvents.count,
 	};
 
 	return events;
+}
+
+void b3World_BeginBulkCreate( b3WorldId worldId )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world != NULL )
+	{
+		b3BroadPhase_BeginBulk( &world->broadPhase );
+	}
+}
+
+void b3World_EndBulkCreate( b3WorldId worldId )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world != NULL )
+	{
+		b3BroadPhase_EndBulk( &world->broadPhase );
+	}
+}
+
+void b3World_EnableContactImpulseEvents( b3WorldId worldId, bool flag )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	world->enableContactImpulseEvents = flag;
 }
 
 b3JointEvents b3World_GetJointEvents( b3WorldId worldId )
@@ -2204,12 +2304,11 @@ b3JointEvents b3World_GetJointEvents( b3WorldId worldId )
 
 bool b3World_IsValid( b3WorldId id )
 {
-	if ( id.index1 < 1 || B3_MAX_WORLDS < id.index1 )
+	b3World* world = b3TryGetWorldSlot( id.index1 - 1 );
+	if ( world == NULL )
 	{
 		return false;
 	}
-
-	b3World* world = b3_worlds + ( id.index1 - 1 );
 
 	if ( world->worldId != id.index1 - 1 )
 	{
@@ -2222,13 +2321,13 @@ bool b3World_IsValid( b3WorldId id )
 
 bool b3Body_IsValid( b3BodyId id )
 {
-	if ( B3_MAX_WORLDS <= id.world0 )
+	b3World* world = b3TryGetWorldSlot( id.world0 );
+	if ( world == NULL )
 	{
 		// invalid world
 		return false;
 	}
 
-	b3World* world = b3_worlds + id.world0;
 	if ( world->worldId != id.world0 )
 	{
 		// world is free
@@ -2261,12 +2360,12 @@ bool b3Body_IsValid( b3BodyId id )
 
 bool b3Shape_IsValid( b3ShapeId id )
 {
-	if ( B3_MAX_WORLDS <= id.world0 )
+	b3World* world = b3TryGetWorldSlot( id.world0 );
+	if ( world == NULL )
 	{
 		return false;
 	}
 
-	b3World* world = b3_worlds + id.world0;
 	if ( world->worldId != id.world0 )
 	{
 		// world is free
@@ -2293,12 +2392,12 @@ bool b3Shape_IsValid( b3ShapeId id )
 
 bool b3Joint_IsValid( b3JointId id )
 {
-	if ( B3_MAX_WORLDS <= id.world0 )
+	b3World* world = b3TryGetWorldSlot( id.world0 );
+	if ( world == NULL )
 	{
 		return false;
 	}
 
-	b3World* world = b3_worlds + id.world0;
 	if ( world->worldId != id.world0 )
 	{
 		// world is free
@@ -2325,12 +2424,12 @@ bool b3Joint_IsValid( b3JointId id )
 
 bool b3Contact_IsValid( b3ContactId id )
 {
-	if ( B3_MAX_WORLDS <= id.world0 )
+	b3World* world = b3TryGetWorldSlot( id.world0 );
+	if ( world == NULL )
 	{
 		return false;
 	}
 
-	b3World* world = b3_worlds + id.world0;
 	if ( world->worldId != id.world0 )
 	{
 		// world is free
@@ -2958,6 +3057,7 @@ static uint64_t b3GetWorldByteCount( b3World* world, bool log )
 		taskContextBytes += b3GetBitSetBytes( &taskContext->contactStateBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->jointStateBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->hitEventBitSet );
+		taskContextBytes += b3GetBitSetBytes( &taskContext->impulseEventBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->awakeIslandBitSet );
 	}
 
@@ -2986,6 +3086,7 @@ static uint64_t b3GetWorldByteCount( b3World* world, bool log )
 	eventBytes += b3Array_ByteCount( world->contactEndEvents[0] );
 	eventBytes += b3Array_ByteCount( world->contactEndEvents[1] );
 	eventBytes += b3Array_ByteCount( world->contactHitEvents );
+	eventBytes += b3Array_ByteCount( world->contactImpulseEvents );
 	eventBytes += b3Array_ByteCount( world->jointEvents );
 	total += eventBytes;
 

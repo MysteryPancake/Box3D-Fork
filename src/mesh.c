@@ -1116,6 +1116,34 @@ typedef struct
 	uint8_t triangleEdgeIndex2;
 } b3MeshEdge;
 
+// An edge shared by exactly two triangles, with its index (0, 1 or 2) in each.
+typedef struct
+{
+	int triangle1;
+	int triangle2;
+	uint8_t edgeIndex1;
+	uint8_t edgeIndex2;
+} b3MeshEdgePair;
+
+// What the edge data needs from the triangles alone: the edge pairs, in the order of their first edge (triangle * 3 +
+// edge index), and the triangles around each vertex.
+struct b3MeshTopology
+{
+	int vertexCount;
+	int triangleCount;
+
+	// The hash of the triangles it was found from, checked by b3RefitMesh (B3_VALIDATE).
+	uint64_t triangleHash;
+
+	int pairCount;
+	int pairCapacity;
+	b3MeshEdgePair* pairs;
+
+	// The triangles around vertex v are fans[fanStarts[v]] to fans[fanStarts[v + 1] - 1], in triangle order.
+	int* fanStarts;
+	int* fans;
+};
+
 #define B3_EDGE_ANGLE_STEPS 127.0f
 
 // Lookup table for 8-bit compressed triangle neighbor angles.
@@ -1663,27 +1691,24 @@ bool b3IsInMeshVertexRing( const b3Mesh* mesh, int triangleIndex, int vertexInde
 	return true;
 }
 
-static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
+static uint64_t b3HashMeshTriangles( const b3MeshData* mesh )
 {
-	b3MeshTriangle* triangles = b3GetMeshTrianglesWrite( mesh );
-	const b3Vec3* vertices = b3GetMeshVertices( mesh );
-	uint8_t* flags = b3GetMeshFlagsWrite( mesh );
-	int8_t* edgeAngles = b3GetMeshEdgeAnglesWrite( mesh );
-	B3_ASSERT( edgeAngles != NULL );
+	int byteCount = mesh->triangleCount * (int)sizeof( b3MeshTriangle );
+	return b3Hash64NonZero( (const uint8_t*)b3GetMeshTriangles( mesh ), byteCount );
+}
 
+b3MeshTopology* b3CreateMeshTopology( const b3MeshData* mesh )
+{
+	const b3MeshTriangle* triangles = b3GetMeshTriangles( mesh );
+	int vertexCount = mesh->vertexCount;
 	int triangleCount = mesh->triangleCount;
 	int edgeCount = 3 * triangleCount;
-
-	for ( int i = 0; i < edgeCount; ++i )
-	{
-		edgeAngles[i] = B3_BOUNDARY_EDGE_ANGLE;
-	}
 
 	b3MeshEdge* edges = B3_ALLOC( b3MeshEdge, edgeCount );
 
 	for ( int i = 0; i < triangleCount; ++i )
 	{
-		b3MeshTriangle* triangle = triangles + i;
+		const b3MeshTriangle* triangle = triangles + i;
 		int i1 = triangle->index1;
 		int i2 = triangle->index2;
 		int i3 = triangle->index3;
@@ -1711,20 +1736,9 @@ static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
 		edges[3 * i + 2].triangleEdgeIndex1 = 2;
 		edges[3 * i + 2].triangleEdgeIndex2 = 0xFF;
 		edges[3 * i + 2].triangleCount = 1;
-
-		b3Vec3 v1 = vertices[i1];
-		b3Vec3 v2 = vertices[i2];
-		b3Vec3 v3 = vertices[i3];
-
-		b3Vec3 e1 = b3Sub( v2, v1 );
-		b3Vec3 e2 = b3Sub( v3, v1 );
-		b3Vec3 n = b3Cross( e1, e2 );
-
-		normals[i] = b3Normalize( n );
 	}
 
 	// Counting sort for edges. Faster than a hashtable.
-	int vertexCount = mesh->vertexCount;
 	int* edgeStarts = B3_ALLOC( int, ( vertexCount + 1 ) );
 	int* sortedEdges = B3_ALLOC( int, edgeCount );
 	int* stamps = B3_ALLOC( int, vertexCount );
@@ -1797,6 +1811,113 @@ static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
 	B3_FREE( stamps, int, vertexCount );
 	B3_FREE( sortedEdges, int, edgeCount );
 	B3_FREE( edgeStarts, int, ( vertexCount + 1 ) );
+	b3MeshTopology* topology = B3_ALLOC( b3MeshTopology, 1 );
+	topology->vertexCount = vertexCount;
+	topology->triangleCount = triangleCount;
+	topology->triangleHash = b3HashMeshTriangles( mesh );
+
+	// Each pair takes two edges.
+	topology->pairCapacity = b3MaxInt( edgeCount / 2, 1 );
+	topology->pairs = B3_ALLOC( b3MeshEdgePair, topology->pairCapacity );
+	int pairCount = 0;
+	for ( int i = 0; i < edgeCount; ++i )
+	{
+		const b3MeshEdge* edge = edges + i;
+		if ( edge->triangleCount != 2 )
+		{
+			continue;
+		}
+
+		B3_ASSERT( edge->triangleEdgeIndex1 < 3 );
+		B3_ASSERT( edge->triangleEdgeIndex2 < 3 );
+		B3_ASSERT( pairCount < topology->pairCapacity );
+		b3MeshEdgePair* pair = topology->pairs + pairCount;
+		pair->triangle1 = edge->triangle1;
+		pair->triangle2 = edge->triangle2;
+		pair->edgeIndex1 = edge->triangleEdgeIndex1;
+		pair->edgeIndex2 = edge->triangleEdgeIndex2;
+		pairCount += 1;
+	}
+	topology->pairCount = pairCount;
+
+	B3_FREE( edges, b3MeshEdge, edgeCount );
+
+	// Triangle fans per vertex via counting sort and prefix sum.
+	int* fanStarts = B3_ALLOC( int, ( vertexCount + 1 ) );
+	int* fans = B3_ALLOC( int, edgeCount );
+	int* cursors = B3_ALLOC( int, vertexCount );
+
+	memset( fanStarts, 0, ( vertexCount + 1 ) * sizeof( int ) );
+	for ( int i = 0; i < triangleCount; ++i )
+	{
+		fanStarts[triangles[i].index1 + 1] += 1;
+		fanStarts[triangles[i].index2 + 1] += 1;
+		fanStarts[triangles[i].index3 + 1] += 1;
+	}
+
+	for ( int i = 0; i < vertexCount; ++i )
+	{
+		fanStarts[i + 1] += fanStarts[i];
+	}
+
+	memcpy( cursors, fanStarts, vertexCount * sizeof( int ) );
+	for ( int i = 0; i < triangleCount; ++i )
+	{
+		fans[cursors[triangles[i].index1]++] = i;
+		fans[cursors[triangles[i].index2]++] = i;
+		fans[cursors[triangles[i].index3]++] = i;
+	}
+
+	B3_FREE( cursors, int, vertexCount );
+
+	topology->fanStarts = fanStarts;
+	topology->fans = fans;
+	return topology;
+}
+
+void b3DestroyMeshTopology( b3MeshTopology* topology )
+{
+	if ( topology == NULL )
+	{
+		return;
+	}
+
+	B3_FREE( topology->fans, int, 3 * topology->triangleCount );
+	B3_FREE( topology->fanStarts, int, ( topology->vertexCount + 1 ) );
+	B3_FREE( topology->pairs, b3MeshEdgePair, topology->pairCapacity );
+	B3_FREE( topology, b3MeshTopology, 1 );
+}
+
+static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals, const b3MeshTopology* topology )
+{
+	b3MeshTriangle* triangles = b3GetMeshTrianglesWrite( mesh );
+	const b3Vec3* vertices = b3GetMeshVertices( mesh );
+	uint8_t* flags = b3GetMeshFlagsWrite( mesh );
+	int8_t* edgeAngles = b3GetMeshEdgeAnglesWrite( mesh );
+	B3_ASSERT( edgeAngles != NULL );
+
+	int triangleCount = mesh->triangleCount;
+	int edgeCount = 3 * triangleCount;
+	B3_ASSERT( topology->triangleCount == triangleCount );
+
+	for ( int i = 0; i < edgeCount; ++i )
+	{
+		edgeAngles[i] = B3_BOUNDARY_EDGE_ANGLE;
+	}
+
+	for ( int i = 0; i < triangleCount; ++i )
+	{
+		b3MeshTriangle* triangle = triangles + i;
+		b3Vec3 v1 = vertices[triangle->index1];
+		b3Vec3 v2 = vertices[triangle->index2];
+		b3Vec3 v3 = vertices[triangle->index3];
+
+		b3Vec3 e1 = b3Sub( v2, v1 );
+		b3Vec3 e2 = b3Sub( v3, v1 );
+		b3Vec3 n = b3Cross( e1, e2 );
+
+		normals[i] = b3Normalize( n );
+	}
 
 	int angleCapacity = ( edgeCount / 2 + 3 ) & ~3;
 	float* angleYs = B3_ALLOC( float, angleCapacity );
@@ -1805,16 +1926,10 @@ static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
 	int* angleSlots = B3_ALLOC( int, 2 * angleCapacity );
 	int angleCount = 0;
 
-	for ( int i = 0; i < edgeCount; ++i )
+	int pairCount = topology->pairCount;
+	for ( int pairIndex = 0; pairIndex < pairCount; ++pairIndex )
 	{
-		b3MeshEdge* edge = edges + i;
-		if ( edge->triangleCount != 2 )
-		{
-			continue;
-		}
-
-		B3_ASSERT( edge->triangleEdgeIndex1 < 3 );
-		B3_ASSERT( edge->triangleEdgeIndex2 < 3 );
+		const b3MeshEdgePair* edge = topology->pairs + pairIndex;
 
 		b3MeshTriangle* triangle1 = triangles + edge->triangle1;
 		b3MeshTriangle* triangle2 = triangles + edge->triangle2;
@@ -1827,7 +1942,7 @@ static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
 
 		int opposite = B3_NULL_INDEX;
 
-		switch ( edge->triangleEdgeIndex2 )
+		switch ( edge->edgeIndex2 )
 		{
 			case 0:
 				opposite = j3;
@@ -1859,8 +1974,8 @@ static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
 		// Quantize the angles between neighboring normals.
 		int indices1[3] = { i1, i2, i3 };
 		int indices2[3] = { j1, j2, j3 };
-		int k1 = edge->triangleEdgeIndex1;
-		int k2 = edge->triangleEdgeIndex2;
+		int k1 = edge->edgeIndex1;
+		int k2 = edge->edgeIndex2;
 		if ( indices1[k1] == indices2[( k2 + 1 ) % 3] )
 		{
 			b3Vec3 a = vertices[indices1[k1]];
@@ -1882,15 +1997,15 @@ static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
 		if ( signedVolume > 0.0f || cosAngle > cos5Deg )
 		{
 			int edgeFlags[3] = { b3_concaveEdge1, b3_concaveEdge2, b3_concaveEdge3 };
-			*flag1 |= edgeFlags[edge->triangleEdgeIndex1];
-			*flag2 |= edgeFlags[edge->triangleEdgeIndex2];
+			*flag1 |= edgeFlags[edge->edgeIndex1];
+			*flag2 |= edgeFlags[edge->edgeIndex2];
 		}
 
 		if ( signedVolume < 0.0f || cosAngle > cos5Deg )
 		{
 			int edgeFlags[3] = { b3_inverseConcaveEdge1, b3_inverseConcaveEdge2, b3_inverseConcaveEdge3 };
-			*flag1 |= edgeFlags[edge->triangleEdgeIndex1];
-			*flag2 |= edgeFlags[edge->triangleEdgeIndex2];
+			*flag1 |= edgeFlags[edge->edgeIndex1];
+			*flag2 |= edgeFlags[edge->edgeIndex2];
 		}
 	}
 
@@ -1955,8 +2070,6 @@ static void b3IdentifyEdges( b3MeshData* mesh, b3Vec3* normals )
 			}
 		}
 	}
-
-	B3_FREE( edges, b3MeshEdge, edgeCount );
 }
 
 // Push the ring entry directions of a vertex to the encoder. Returns the cliff count.
@@ -2020,23 +2133,18 @@ static int b3BuildVertexRing( const b3MeshData* mesh, const b3Vec3* normals, con
 
 // Build a neighbor angle ring for each vertex. Used to mitigate ghost collisions with minimal tolerances
 // and fudge factors.
-static b3MeshData* b3AppendVertexRings( b3MeshData* mesh, const b3Vec3* normals )
+static b3MeshData* b3AppendVertexRings( b3MeshData* mesh, const b3Vec3* normals, const b3MeshTopology* topology )
 {
-	const b3MeshTriangle* triangles = b3GetMeshTriangles( mesh );
 	const uint8_t* vertexFlags = b3GetMeshVertexFlags( mesh );
 	B3_ASSERT( vertexFlags != NULL );
 
 	int vertexCount = mesh->vertexCount;
 	int triangleCount = mesh->triangleCount;
-
-	// Triangle fan counts per vertex via counting sort and prefix sum.
-	int* fanStarts = B3_ALLOC( int, ( vertexCount + 1 ) );
+	B3_ASSERT( topology->vertexCount == vertexCount && topology->triangleCount == triangleCount );
 
 	// Sub-arrays of triangle fans for each vertex.
-	int* fans = B3_ALLOC( int, ( 3 * triangleCount ) );
-
-	// Cursors for walking fan sub-arrays.
-	int* cursors = B3_ALLOC( int, vertexCount );
+	const int* fanStarts = topology->fanStarts;
+	const int* fans = topology->fans;
 
 	// Edge stamps to avoid visiting the same edge twice when
 	// iterating triangles.
@@ -2044,28 +2152,6 @@ static b3MeshData* b3AppendVertexRings( b3MeshData* mesh, const b3Vec3* normals 
 
 	// Byte offsets for each sub-array of ring entries per vertex.
 	int* ringStarts = B3_ALLOC( int, ( vertexCount + 1 ) );
-
-	// Counting sort
-	memset( fanStarts, 0, ( vertexCount + 1 ) * sizeof( int ) );
-	for ( int i = 0; i < triangleCount; ++i )
-	{
-		fanStarts[triangles[i].index1 + 1] += 1;
-		fanStarts[triangles[i].index2 + 1] += 1;
-		fanStarts[triangles[i].index3 + 1] += 1;
-	}
-
-	for ( int i = 0; i < vertexCount; ++i )
-	{
-		fanStarts[i + 1] += fanStarts[i];
-	}
-
-	memcpy( cursors, fanStarts, vertexCount * sizeof( int ) );
-	for ( int i = 0; i < triangleCount; ++i )
-	{
-		fans[cursors[triangles[i].index1]++] = i;
-		fans[cursors[triangles[i].index2]++] = i;
-		fans[cursors[triangles[i].index3]++] = i;
-	}
 
 	for ( int i = 0; i < vertexCount; ++i )
 	{
@@ -2136,8 +2222,8 @@ static b3MeshData* b3AppendVertexRings( b3MeshData* mesh, const b3Vec3* normals 
 	// We now have the required space, grow the blob.
 	size_t byteCount = ringOffset + b3AlignUp8( offset - ringOffset );
 	b3MeshData* result = b3Alloc( byteCount );
-	memset( result, 0, byteCount );
 	memcpy( result, mesh, mesh->byteCount );
+	memset( (uint8_t*)result + mesh->byteCount, 0, byteCount - mesh->byteCount );
 	b3Free( mesh, mesh->byteCount );
 
 	result->byteCount = (int)byteCount;
@@ -2169,9 +2255,6 @@ static b3MeshData* b3AppendVertexRings( b3MeshData* mesh, const b3Vec3* normals 
 	B3_FREE( encoder.x, float, encoder.capacity );
 	B3_FREE( ringStarts, int, ( vertexCount + 1 ) );
 	B3_FREE( stamps, int, vertexCount );
-	B3_FREE( cursors, int, vertexCount );
-	B3_FREE( fans, int, ( 3 * triangleCount ) );
-	B3_FREE( fanStarts, int, ( vertexCount + 1 ) );
 
 	return result;
 }
@@ -2780,10 +2863,13 @@ b3MeshData* b3CreateMesh( const b3MeshDef* def, int* degenerateTriangleIndices, 
 		int meshTriangleCount = mesh->triangleCount;
 		b3Vec3* normals = B3_ALLOC( b3Vec3, meshTriangleCount );
 
-		b3IdentifyEdges( mesh, normals );
+		b3MeshTopology* topology = b3CreateMeshTopology( mesh );
 
-		mesh = b3AppendVertexRings( mesh, normals );
+		b3IdentifyEdges( mesh, normals, topology );
 
+		mesh = b3AppendVertexRings( mesh, normals, topology );
+
+		b3DestroyMeshTopology( topology );
 		B3_FREE( normals, b3Vec3, meshTriangleCount );
 	}
 
@@ -2799,6 +2885,147 @@ b3MeshData* b3CreateMesh( const b3MeshDef* def, int* degenerateTriangleIndices, 
 	mesh->hash = b3Hash64NonZero( (uint8_t*)mesh, mesh->byteCount );
 
 	return mesh;
+}
+
+float b3GetMeshTreeCost( const b3MeshData* mesh )
+{
+	const b3MeshNode* nodes = b3GetMeshNodes( mesh );
+	float area = 0.0f;
+	for ( int i = 0; i < mesh->nodeCount; ++i )
+	{
+		b3Vec3 d = b3Sub( nodes[i].upperBound, nodes[i].lowerBound );
+		area += d.x * d.y + d.y * d.z + d.z * d.x;
+	}
+
+	return mesh->surfaceArea > 0.0f ? area / mesh->surfaceArea : 0.0f;
+}
+
+b3MeshData* b3RefitMesh( const b3MeshData* mesh, const b3Vec3* vertices, int vertexCount, const int32_t* skippedIndices,
+						 int skippedCount, float maxTreeCost, const b3MeshTopology* topology )
+{
+	if ( vertices == NULL || vertexCount != mesh->vertexCount || skippedCount != mesh->degenerateCount )
+	{
+		return NULL;
+	}
+
+	if ( topology != NULL &&
+		 ( topology->vertexCount != mesh->vertexCount || topology->triangleCount != mesh->triangleCount ) )
+	{
+		return NULL;
+	}
+
+	// Another mesh's topology with the same counts would give wrong edge data.
+	B3_VALIDATE( topology == NULL || topology->triangleHash == b3HashMeshTriangles( mesh ) );
+
+	if ( skippedCount > 0 && skippedIndices == NULL )
+	{
+		return NULL;
+	}
+
+	float minArea = 0.01f * B3_LINEAR_SLOP * B3_LINEAR_SLOP;
+
+	// A triangle b3CreateMesh skipped would be a hole if it is not degenerate any more.
+	for ( int i = 0; i < skippedCount; ++i )
+	{
+		int index1 = skippedIndices[3 * i + 0];
+		int index2 = skippedIndices[3 * i + 1];
+		int index3 = skippedIndices[3 * i + 2];
+
+		B3_ASSERT( 0 <= index1 && index1 < vertexCount );
+		B3_ASSERT( 0 <= index2 && index2 < vertexCount );
+		B3_ASSERT( 0 <= index3 && index3 < vertexCount );
+
+		b3Vec3 edge1 = b3Sub( vertices[index2], vertices[index1] );
+		b3Vec3 edge2 = b3Sub( vertices[index3], vertices[index1] );
+		float area = 0.5f * b3Length( b3Cross( edge1, edge2 ) );
+		if ( !( area < minArea ) )
+		{
+			return NULL;
+		}
+	}
+
+	// The vertex rings are the last block and their size depends on the vertices.
+	int byteCount = mesh->vertexRingOffset > 0 ? mesh->vertexRingOffset : mesh->byteCount;
+	b3MeshData* result = b3Alloc( byteCount );
+	memcpy( result, mesh, byteCount );
+	result->byteCount = byteCount;
+	result->vertexRingOffset = 0;
+	memcpy( b3GetMeshVerticesWrite( result ), vertices, vertexCount * sizeof( b3Vec3 ) );
+
+	b3MeshNode* nodes = b3GetMeshNodesWrite( result );
+	const b3MeshTriangle* triangles = b3GetMeshTriangles( result );
+	float surfaceArea = 0.0f;
+	bool valid = true;
+
+	// Children follow their parent, so going backwards visits them first.
+	for ( int i = result->nodeCount - 1; i >= 0 && valid; --i )
+	{
+		b3MeshNode* node = nodes + i;
+		if ( b3IsLeaf( node ) == false )
+		{
+			const b3MeshNode* left = b3GetLeftChild( node );
+			const b3MeshNode* right = b3GetRightChild( node );
+			node->lowerBound = b3Min( left->lowerBound, right->lowerBound );
+			node->upperBound = b3Max( left->upperBound, right->upperBound );
+			continue;
+		}
+
+		b3AABB box = B3_BOUNDS3_EMPTY;
+		int triangleCount = node->data.asLeaf.triangleCount;
+		for ( int j = 0; j < triangleCount; ++j )
+		{
+			b3MeshTriangle triangle = triangles[node->triangleOffset + j];
+			b3Vec3 vertex1 = vertices[triangle.index1];
+			b3Vec3 vertex2 = vertices[triangle.index2];
+			b3Vec3 vertex3 = vertices[triangle.index3];
+
+			float area = 0.5f * b3Length( b3Cross( b3Sub( vertex2, vertex1 ), b3Sub( vertex3, vertex1 ) ) );
+			if ( !( area >= minArea ) )
+			{
+				valid = false;
+				break;
+			}
+
+			surfaceArea += area;
+			box.lowerBound = b3Min( box.lowerBound, b3Min( vertex1, b3Min( vertex2, vertex3 ) ) );
+			box.upperBound = b3Max( box.upperBound, b3Max( vertex1, b3Max( vertex2, vertex3 ) ) );
+		}
+
+		node->lowerBound = box.lowerBound;
+		node->upperBound = box.upperBound;
+	}
+
+	result->bounds = (b3AABB){ nodes[0].lowerBound, nodes[0].upperBound };
+	result->surfaceArea = surfaceArea;
+
+	if ( valid == false || b3IsSaneAABB( result->bounds ) == false || b3GetMeshTreeCost( result ) > maxTreeCost )
+	{
+		b3Free( result, byteCount );
+		return NULL;
+	}
+
+	if ( result->edgeAngleOffset > 0 )
+	{
+		// b3IdentifyEdges adds to the flags.
+		memset( b3GetMeshFlagsWrite( result ), 0, result->triangleCount * sizeof( uint8_t ) );
+
+		int triangleCount = result->triangleCount;
+		b3Vec3* normals = B3_ALLOC( b3Vec3, triangleCount );
+		b3MeshTopology* made = topology == NULL ? b3CreateMeshTopology( result ) : NULL;
+		const b3MeshTopology* adjacency = topology != NULL ? topology : made;
+		b3IdentifyEdges( result, normals, adjacency );
+		result = b3AppendVertexRings( result, normals, adjacency );
+		b3DestroyMeshTopology( made );
+		B3_FREE( normals, b3Vec3, triangleCount );
+	}
+
+	B3_VALIDATE( b3IsNonDegenerate( result, minArea ) );
+	B3_VALIDATE( b3IsConsistent( result ) );
+
+	result->hash = 0;
+	result->hash = b3Hash64NonZero( (uint8_t*)result, result->byteCount );
+
+	return result;
 }
 
 void b3DestroyMesh( b3MeshData* mesh )
