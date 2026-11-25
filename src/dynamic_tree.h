@@ -104,6 +104,18 @@ static inline bool b3NeedsRebuild( const b3DynamicTree* tree )
 }
 
 int b3CreateTreeProxyInternal( b3DynamicTree* tree, b3AABB aabb, uint64_t categoryBits, uint64_t userData, bool markMoved );
+
+// Leaves of proxies made in bulk, waiting to be put in the tree.
+typedef struct b3PendingLeaves
+{
+	b3TreeNode* leaves;
+	int count;
+	int capacity;
+} b3PendingLeaves;
+
+int b3DynamicTree_CreateDeferredProxy( b3DynamicTree* tree, b3AABB aabb, uint64_t categoryBits, uint64_t userData, bool markMoved,
+									   b3PendingLeaves* pending );
+void b3DynamicTree_InsertPending( b3DynamicTree* tree, b3PendingLeaves* pending );
 void b3DynamicTree_MoveProxyInternal( b3DynamicTree* tree, int proxyId, b3AABB aabb, bool markMoved );
 
 void b3DynamicTree_MarkProxyMovedSerial( b3DynamicTree* tree, int proxyId );
