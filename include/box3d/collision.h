@@ -399,6 +399,24 @@ B3_API b3MeshData* b3CreatePlatformMesh( b3Vec3 center, float height, float topW
 /// Create a generic mesh.
 B3_API b3MeshData* b3CreateMesh( const b3MeshDef* def, int* degenerateTriangleIndices, int degenerateCapacity );
 
+/// Create a mesh from another one and new vertex positions, keeping its tree layout, triangle order and materials. Only
+/// the bounds and the edge data are computed again, so this is faster than b3CreateMesh for a deforming mesh.
+/// @param mesh the mesh to start from. It is not changed.
+/// @param vertices the new positions, in the order of the mesh's vertices (welding changes that order)
+/// @param vertexCount must be the mesh's vertex count
+/// @param skippedIndices three vertex indices for each degenerate triangle b3CreateMesh reported, which the mesh does not
+/// hold. May be NULL if there are none.
+/// @param skippedCount the number of those triangles, must be the mesh's degenerateCount
+/// @param maxTreeCost the tree cost that is too much, see b3GetMeshTreeCost
+/// @return NULL if a triangle of the mesh is degenerate now, a skipped one no longer is, the bounds are not sane or the
+/// tree cost is above maxTreeCost. Use b3CreateMesh then.
+B3_API b3MeshData* b3RefitMesh( const b3MeshData* mesh, const b3Vec3* vertices, int vertexCount, const int32_t* skippedIndices,
+								int skippedCount, float maxTreeCost );
+
+/// Get the surface area of the tree's node bounds relative to the surface area of the triangles. A tree that is refit
+/// to a shape it was not built for has a higher cost, and slower queries.
+B3_API float b3GetMeshTreeCost( const b3MeshData* mesh );
+
 /// Destroy a mesh.
 B3_API void b3DestroyMesh( b3MeshData* mesh );
 

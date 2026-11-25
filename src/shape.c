@@ -1915,62 +1915,35 @@ b3Vec3 b3Shape_GetClosestPoint( b3ShapeId shapeId, b3Vec3 target )
 	return b3TransformPoint( transform, output.pointA );
 }
 
+// Draws each hull triangle's wind force from b3ComputeShapeWind. This writes to the world, so b3Shape_ComputeWind is
+// then not safe to call from several threads.
 #define B3_DEBUG_WIND 0
 
 // https://en.wikipedia.org/wiki/Density_of_air
 // https://www.engineeringtoolbox.com/wind-load-d_1775.html
 // force = 0.5 * air_density * velocity^2 * area
 // https://en.wikipedia.org/wiki/Lift_(force)
-void b3Shape_ApplyWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, float maxSpeed, bool wake )
+// Wind acts on spheres, capsules and hulls of dynamic bodies that are not disabled
+static bool b3ShapeTakesWind( const b3Shape* shape, const b3Body* body )
 {
-	B3_CHECK_INPUT( b3IsValidVec3( wind ) );
-	B3_CHECK_INPUT( b3IsValidFloat( drag ) );
-	B3_CHECK_INPUT( b3IsValidFloat( lift ) );
-	B3_CHECK_INPUT( b3IsValidFloat( maxSpeed ) );
-
-	b3World* world = b3GetWorld( shapeId.world0 );
-	if ( world == NULL )
-	{
-		return;
-	}
-
-	B3_REC( world, ShapeApplyWind, shapeId, wind, drag, lift, maxSpeed, wake );
-
-	b3Shape* shape = b3GetShape( world, shapeId );
-
 	b3ShapeType shapeType = shape->type;
 	if ( shapeType != b3_sphereShape && shapeType != b3_capsuleShape && shapeType != b3_hullShape )
 	{
-		return;
+		return false;
 	}
 
-	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
+	return body->type == b3_dynamicBody && body->setIndex != b3_disabledSet;
+}
 
-	if ( body->type != b3_dynamicBody )
-	{
-		return;
-	}
-
-	if ( body->setIndex == b3_disabledSet )
-	{
-		return;
-	}
-
-	if ( body->setIndex >= b3_firstSleepingSet && wake == false )
-	{
-		return;
-	}
-
-	if ( body->setIndex != b3_awakeSet )
-	{
-		// Must wake for state to exist
-		b3WakeBodyWithLock( world, body );
-	}
-
-	B3_ASSERT( body->setIndex == b3_awakeSet );
-
+// The wind force on a shape, about its body's center of mass. Reads the world only. A body outside the awake set has
+// no velocity state and is treated as at rest.
+static b3WindForce b3ComputeShapeWind( b3World* world, b3Shape* shape, b3Body* body, b3Vec3 wind, float drag, float lift,
+									   float maxSpeed )
+{
 	b3BodySim* sim = b3GetBodySim( world, body );
 	b3BodyState* state = b3GetBodyState( world, body );
+	b3Vec3 linearVelocity = state != NULL ? state->linearVelocity : b3Vec3_zero;
+	b3Vec3 angularVelocity = state != NULL ? state->angularVelocity : b3Vec3_zero;
 	// Only the rotation is used below, so the demoted world transform is exact
 	b3Transform transform = b3ToRelativeTransform( sim->transform, b3Pos_zero );
 
@@ -1989,7 +1962,7 @@ void b3Shape_ApplyWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, 
 			float radius = shape->sphere.radius;
 			b3Vec3 centroid = shape->localCentroid;
 			b3Vec3 lever = b3RotateVector( transform.q, b3Sub( centroid, sim->localCenter ) );
-			b3Vec3 shapeVelocity = b3Add( state->linearVelocity, b3Cross( state->angularVelocity, lever ) );
+			b3Vec3 shapeVelocity = b3Add( linearVelocity, b3Cross( angularVelocity, lever ) );
 			b3Vec3 relativeVelocity = b3MulSub( wind, drag, shapeVelocity );
 			float speed;
 			b3Vec3 direction = b3GetLengthAndNormalize( &speed, relativeVelocity );
@@ -2004,7 +1977,7 @@ void b3Shape_ApplyWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, 
 		{
 			b3Vec3 centroid = shape->localCentroid;
 			b3Vec3 lever = b3RotateVector( transform.q, b3Sub( centroid, sim->localCenter ) );
-			b3Vec3 shapeVelocity = b3Add( state->linearVelocity, b3Cross( state->angularVelocity, lever ) );
+			b3Vec3 shapeVelocity = b3Add( linearVelocity, b3Cross( angularVelocity, lever ) );
 			b3Vec3 relativeVelocity = b3MulSub( wind, drag, shapeVelocity );
 			float speed;
 			b3Vec3 direction = b3GetLengthAndNormalize( &speed, relativeVelocity );
@@ -2041,8 +2014,6 @@ void b3Shape_ApplyWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, 
 			const b3HullHalfEdge* edges = b3GetHullEdges( shape->hull );
 			const b3Plane* planes = b3GetHullPlanes( shape->hull );
 
-			b3Vec3 linearVelocity = state->linearVelocity;
-			b3Vec3 angularVelocity = state->angularVelocity;
 			b3Vec3 localCenterOfMass = sim->localCenter;
 
 			for ( int i = 0; i < faceCount; ++i )
@@ -2126,8 +2097,72 @@ void b3Shape_ApplyWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, 
 			break;
 	}
 
-	sim->force = b3Add( sim->force, force );
-	sim->torque = b3Add( sim->torque, torque );
+	return (b3WindForce){ force, torque };
+}
+
+b3WindForce b3Shape_ComputeWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, float maxSpeed )
+{
+	b3WindForce result = { 0 };
+	B3_CHECK_INPUT_RETURN( b3IsValidVec3( wind ), result );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( drag ), result );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( lift ), result );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( maxSpeed ) && maxSpeed >= 0.0f, result );
+
+	b3World* world = b3GetWorld( shapeId.world0 );
+	if ( world == NULL )
+	{
+		return result;
+	}
+
+	b3Shape* shape = b3GetShape( world, shapeId );
+	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
+	if ( b3ShapeTakesWind( shape, body ) == false )
+	{
+		return result;
+	}
+
+	return b3ComputeShapeWind( world, shape, body, wind, drag, lift, maxSpeed );
+}
+
+void b3Shape_ApplyWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, float maxSpeed, bool wake )
+{
+	B3_CHECK_INPUT( b3IsValidVec3( wind ) );
+	B3_CHECK_INPUT( b3IsValidFloat( drag ) );
+	B3_CHECK_INPUT( b3IsValidFloat( lift ) );
+	B3_CHECK_INPUT( b3IsValidFloat( maxSpeed ) && maxSpeed >= 0.0f );
+
+	b3World* world = b3GetWorld( shapeId.world0 );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	B3_REC( world, ShapeApplyWind, shapeId, wind, drag, lift, maxSpeed, wake );
+
+	b3Shape* shape = b3GetShape( world, shapeId );
+	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
+	if ( b3ShapeTakesWind( shape, body ) == false )
+	{
+		return;
+	}
+
+	if ( body->setIndex >= b3_firstSleepingSet && wake == false )
+	{
+		return;
+	}
+
+	if ( body->setIndex != b3_awakeSet )
+	{
+		// Must wake for state to exist
+		b3WakeBodyWithLock( world, body );
+	}
+
+	B3_ASSERT( body->setIndex == b3_awakeSet );
+
+	b3WindForce windForce = b3ComputeShapeWind( world, shape, body, wind, drag, lift, maxSpeed );
+	b3BodySim* sim = b3GetBodySim( world, body );
+	sim->force = b3Add( sim->force, windForce.force );
+	sim->torque = b3Add( sim->torque, windForce.torque );
 }
 
 typedef struct b3MeshImpactContext

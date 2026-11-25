@@ -1586,6 +1586,11 @@ static void b3RecDispatch_SphericalJointSetConeLimit( const b3RecArgs_SphericalJ
 	b3SphericalJoint_SetConeLimit( b3RecMakeJointId( rdr, a->joint ), a->angleRadians );
 }
 
+static void b3RecDispatch_SphericalJointSetConeLimits( const b3RecArgs_SphericalJointSetConeLimits* a, b3RecReader* rdr )
+{
+	b3SphericalJoint_SetConeLimits( b3RecMakeJointId( rdr, a->joint ), a->angleX, a->angleY );
+}
+
 static void b3RecDispatch_SphericalJointEnableTwistLimit( const b3RecArgs_SphericalJointEnableTwistLimit* a, b3RecReader* rdr )
 {
 	b3SphericalJoint_EnableTwistLimit( b3RecMakeJointId( rdr, a->joint ), a->enableLimit );

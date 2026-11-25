@@ -1348,6 +1348,131 @@ static int MeshGhostOracle( void )
 	return 0;
 }
 
+// Same tree, triangles, edge data and bounds. The surface area is summed in another order by a refit, so it and the hash
+// may differ in the last bits.
+static bool MeshBlocksMatch( const b3MeshData* mesh1, const b3MeshData* mesh2 )
+{
+	if ( mesh1->byteCount != mesh2->byteCount || fabsf( mesh1->surfaceArea - mesh2->surfaceArea ) > 1e-4f * mesh1->surfaceArea )
+	{
+		return false;
+	}
+
+	b3MeshData header = *mesh2;
+	header.hash = mesh1->hash;
+	header.surfaceArea = mesh1->surfaceArea;
+	size_t size = sizeof( b3MeshData );
+	return memcmp( mesh1, &header, size ) == 0 &&
+		   memcmp( (const uint8_t*)mesh1 + size, (const uint8_t*)mesh2 + size, mesh1->byteCount - size ) == 0;
+}
+
+static int MeshRefit( void )
+{
+	b3MeshData* wave = b3CreateWaveMesh( 12, 12, 1.0f, 0.5f, 0.2f, 0.15f );
+	ENSURE( wave != NULL );
+	int count = wave->vertexCount;
+	b3Vec3* original = malloc( count * sizeof( b3Vec3 ) );
+	b3Vec3* moved = malloc( count * sizeof( b3Vec3 ) );
+	memcpy( original, b3GetMeshVertices( wave ), count * sizeof( b3Vec3 ) );
+	for ( int i = 0; i < count; ++i )
+	{
+		moved[i] = original[i];
+		moved[i].y += 0.3f * sinf( 1.7f * original[i].x ) * cosf( 0.9f * original[i].z );
+	}
+
+	// The same vertices give the same mesh.
+	b3MeshData* same = b3RefitMesh( wave, original, count, NULL, 0, FLT_MAX );
+	ENSURE( same != NULL );
+	ENSURE( MeshBlocksMatch( wave, same ) );
+
+	// Other vertices give other bounds and edge data, and going back restores the mesh: nothing builds up.
+	b3MeshData* other = b3RefitMesh( same, moved, count, NULL, 0, FLT_MAX );
+	ENSURE( other != NULL );
+	ENSURE( MeshBlocksMatch( wave, other ) == false );
+	ENSURE( VertexRingMatches( other, b3Vec3_one, &(int){ 0 }, &(int){ 0 } ) );
+	b3MeshData* back = b3RefitMesh( other, original, count, NULL, 0, FLT_MAX );
+	ENSURE( back != NULL );
+	ENSURE( MeshesMatch( same, back ) );
+
+	// Every triangle is inside the node bounds above it.
+	const b3MeshNode* nodes = b3GetMeshNodes( other );
+	const b3MeshTriangle* triangles = b3GetMeshTriangles( other );
+	for ( int i = 0; i < other->nodeCount; ++i )
+	{
+		b3AABB box = { nodes[i].lowerBound, nodes[i].upperBound };
+		ENSURE( b3AABB_Contains( other->bounds, box ) );
+		if ( nodes[i].data.asLeaf.type != 3 )
+		{
+			const b3MeshNode* right = nodes + i + nodes[i].data.asNode.childOffset;
+			ENSURE( b3AABB_Contains( box, (b3AABB){ nodes[i + 1].lowerBound, nodes[i + 1].upperBound } ) );
+			ENSURE( b3AABB_Contains( box, (b3AABB){ right->lowerBound, right->upperBound } ) );
+			continue;
+		}
+
+		for ( uint32_t j = 0; j < nodes[i].data.asLeaf.triangleCount; ++j )
+		{
+			b3MeshTriangle t = triangles[nodes[i].triangleOffset + j];
+			b3Vec3 p[3] = { moved[t.index1], moved[t.index2], moved[t.index3] };
+			for ( int k = 0; k < 3; ++k )
+			{
+				ENSURE( b3AABB_Contains( box, (b3AABB){ p[k], p[k] } ) );
+			}
+		}
+	}
+
+	// Refused: another vertex count, a tree that is too loose, a triangle that became degenerate.
+	ENSURE( b3GetMeshTreeCost( wave ) > 0.0f );
+	ENSURE( b3RefitMesh( wave, original, count - 1, NULL, 0, FLT_MAX ) == NULL );
+	ENSURE( b3RefitMesh( wave, original, count, NULL, 0, 0.5f * b3GetMeshTreeCost( wave ) ) == NULL );
+	const b3MeshTriangle* first = b3GetMeshTriangles( wave );
+	moved[first->index1] = moved[first->index2];
+	ENSURE( b3RefitMesh( wave, moved, count, NULL, 0, FLT_MAX ) == NULL );
+
+	// A mesh that skipped a degenerate triangle is refit while that triangle stays degenerate: a quad and a sliver on one
+	// of its edges.
+	{
+		b3Vec3 points[5] = {
+			{ 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, -1.0f }, { 0.0f, 0.0f, -1.0f }, { 0.5f, 0.0f, 0.0f },
+		};
+		int32_t indices[9] = { 0, 1, 2, 0, 2, 3, 0, 4, 1 };
+		b3MeshDef def = { 0 };
+		def.vertices = points;
+		def.vertexCount = 5;
+		def.indices = indices;
+		def.triangleCount = 3;
+		def.identifyEdges = true;
+		int skipped = -1;
+		b3MeshData* sliver = b3CreateMesh( &def, &skipped, 1 );
+		ENSURE( sliver != NULL );
+		ENSURE( sliver->triangleCount == 2 && sliver->degenerateCount == 1 && skipped == 2 );
+
+		const int32_t* skippedIndices = indices + 3 * skipped;
+		points[2].y = 0.25f;
+		b3MeshData* refit = b3RefitMesh( sliver, points, 5, skippedIndices, 1, FLT_MAX );
+		b3MeshData* fresh = b3CreateMesh( &def, NULL, 0 );
+		ENSURE( refit != NULL && fresh != NULL );
+		ENSURE( refit->triangleCount == 2 && refit->degenerateCount == 1 );
+		ENSURE( b3AABB_Contains( refit->bounds, fresh->bounds ) && b3AABB_Contains( fresh->bounds, refit->bounds ) );
+
+		// Refused: the skipped triangle is not given, or has an area now.
+		ENSURE( b3RefitMesh( sliver, points, 5, NULL, 0, FLT_MAX ) == NULL );
+		ENSURE( b3RefitMesh( sliver, points, 5, NULL, 1, FLT_MAX ) == NULL );
+		points[4].z = 0.5f;
+		ENSURE( b3RefitMesh( sliver, points, 5, skippedIndices, 1, FLT_MAX ) == NULL );
+
+		b3DestroyMesh( fresh );
+		b3DestroyMesh( refit );
+		b3DestroyMesh( sliver );
+	}
+
+	b3DestroyMesh( back );
+	b3DestroyMesh( other );
+	b3DestroyMesh( same );
+	b3DestroyMesh( wave );
+	free( moved );
+	free( original );
+	return 0;
+}
+
 int MeshTest( void )
 {
 	RUN_SUBTEST( MeshDenseStride );
@@ -1361,6 +1486,7 @@ int MeshTest( void )
 	RUN_SUBTEST( MeshManyTriangles );
 	RUN_SUBTEST( MeshEdgeAngles );
 	RUN_SUBTEST( MeshVertexRing );
+	RUN_SUBTEST( MeshRefit );
 	RUN_SUBTEST( MeshSphereOnRidge );
 	RUN_SUBTEST( MeshHullOnSaddleRidge );
 	RUN_SUBTEST( MeshCapsuleOverCrest );

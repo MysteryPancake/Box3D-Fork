@@ -2801,6 +2801,135 @@ b3MeshData* b3CreateMesh( const b3MeshDef* def, int* degenerateTriangleIndices, 
 	return mesh;
 }
 
+float b3GetMeshTreeCost( const b3MeshData* mesh )
+{
+	const b3MeshNode* nodes = b3GetMeshNodes( mesh );
+	float area = 0.0f;
+	for ( int i = 0; i < mesh->nodeCount; ++i )
+	{
+		b3Vec3 d = b3Sub( nodes[i].upperBound, nodes[i].lowerBound );
+		area += d.x * d.y + d.y * d.z + d.z * d.x;
+	}
+
+	return mesh->surfaceArea > 0.0f ? area / mesh->surfaceArea : 0.0f;
+}
+
+b3MeshData* b3RefitMesh( const b3MeshData* mesh, const b3Vec3* vertices, int vertexCount, const int32_t* skippedIndices,
+						 int skippedCount, float maxTreeCost )
+{
+	if ( vertices == NULL || vertexCount != mesh->vertexCount || skippedCount != mesh->degenerateCount )
+	{
+		return NULL;
+	}
+
+	if ( skippedCount > 0 && skippedIndices == NULL )
+	{
+		return NULL;
+	}
+
+	float minArea = 0.01f * B3_LINEAR_SLOP * B3_LINEAR_SLOP;
+
+	// A triangle b3CreateMesh skipped would be a hole if it is not degenerate any more.
+	for ( int i = 0; i < skippedCount; ++i )
+	{
+		int index1 = skippedIndices[3 * i + 0];
+		int index2 = skippedIndices[3 * i + 1];
+		int index3 = skippedIndices[3 * i + 2];
+
+		B3_ASSERT( 0 <= index1 && index1 < vertexCount );
+		B3_ASSERT( 0 <= index2 && index2 < vertexCount );
+		B3_ASSERT( 0 <= index3 && index3 < vertexCount );
+
+		b3Vec3 edge1 = b3Sub( vertices[index2], vertices[index1] );
+		b3Vec3 edge2 = b3Sub( vertices[index3], vertices[index1] );
+		float area = 0.5f * b3Length( b3Cross( edge1, edge2 ) );
+		if ( !( area < minArea ) )
+		{
+			return NULL;
+		}
+	}
+
+	// The vertex rings are the last block and their size depends on the vertices.
+	int byteCount = mesh->vertexRingOffset > 0 ? mesh->vertexRingOffset : mesh->byteCount;
+	b3MeshData* result = b3Alloc( byteCount );
+	memcpy( result, mesh, byteCount );
+	result->byteCount = byteCount;
+	result->vertexRingOffset = 0;
+	memcpy( b3GetMeshVerticesWrite( result ), vertices, vertexCount * sizeof( b3Vec3 ) );
+
+	b3MeshNode* nodes = b3GetMeshNodesWrite( result );
+	const b3MeshTriangle* triangles = b3GetMeshTriangles( result );
+	float surfaceArea = 0.0f;
+	bool valid = true;
+
+	// Children follow their parent, so going backwards visits them first.
+	for ( int i = result->nodeCount - 1; i >= 0 && valid; --i )
+	{
+		b3MeshNode* node = nodes + i;
+		if ( b3IsLeaf( node ) == false )
+		{
+			const b3MeshNode* left = b3GetLeftChild( node );
+			const b3MeshNode* right = b3GetRightChild( node );
+			node->lowerBound = b3Min( left->lowerBound, right->lowerBound );
+			node->upperBound = b3Max( left->upperBound, right->upperBound );
+			continue;
+		}
+
+		b3AABB box = B3_BOUNDS3_EMPTY;
+		int triangleCount = node->data.asLeaf.triangleCount;
+		for ( int j = 0; j < triangleCount; ++j )
+		{
+			b3MeshTriangle triangle = triangles[node->triangleOffset + j];
+			b3Vec3 vertex1 = vertices[triangle.index1];
+			b3Vec3 vertex2 = vertices[triangle.index2];
+			b3Vec3 vertex3 = vertices[triangle.index3];
+
+			float area = 0.5f * b3Length( b3Cross( b3Sub( vertex2, vertex1 ), b3Sub( vertex3, vertex1 ) ) );
+			if ( !( area >= minArea ) )
+			{
+				valid = false;
+				break;
+			}
+
+			surfaceArea += area;
+			box.lowerBound = b3Min( box.lowerBound, b3Min( vertex1, b3Min( vertex2, vertex3 ) ) );
+			box.upperBound = b3Max( box.upperBound, b3Max( vertex1, b3Max( vertex2, vertex3 ) ) );
+		}
+
+		node->lowerBound = box.lowerBound;
+		node->upperBound = box.upperBound;
+	}
+
+	result->bounds = (b3AABB){ nodes[0].lowerBound, nodes[0].upperBound };
+	result->surfaceArea = surfaceArea;
+
+	if ( valid == false || b3IsSaneAABB( result->bounds ) == false || b3GetMeshTreeCost( result ) > maxTreeCost )
+	{
+		b3Free( result, byteCount );
+		return NULL;
+	}
+
+	if ( result->edgeAngleOffset > 0 )
+	{
+		// b3IdentifyEdges adds to the flags.
+		memset( b3GetMeshFlagsWrite( result ), 0, result->triangleCount * sizeof( uint8_t ) );
+
+		int triangleCount = result->triangleCount;
+		b3Vec3* normals = B3_ALLOC( b3Vec3, triangleCount );
+		b3IdentifyEdges( result, normals );
+		result = b3AppendVertexRings( result, normals );
+		B3_FREE( normals, b3Vec3, triangleCount );
+	}
+
+	B3_VALIDATE( b3IsNonDegenerate( result, minArea ) );
+	B3_VALIDATE( b3IsConsistent( result ) );
+
+	result->hash = 0;
+	result->hash = b3Hash64NonZero( (uint8_t*)result, result->byteCount );
+
+	return result;
+}
+
 void b3DestroyMesh( b3MeshData* mesh )
 {
 	b3Free( mesh, mesh->byteCount );
