@@ -806,6 +806,9 @@ void b3StoreImpulses_Overflow( b3StepContext* context )
 	b3BitSet* hitEventBitSet = &taskContext->hitEventBitSet;
 	bool hasHitEvents = taskContext->hasHitEvents;
 	float negHitThreshold = -world->hitEventThreshold;
+	b3BitSet* impulseEventBitSet = &taskContext->impulseEventBitSet;
+	bool hasImpulseEvents = taskContext->hasImpulseEvents;
+	bool impulseEvents = world->enableContactImpulseEvents;
 
 	for ( int index = 0; index < contactCount; ++index )
 	{
@@ -841,6 +844,12 @@ void b3StoreImpulses_Overflow( b3StepContext* context )
 				mp->normalImpulse = cp->normalImpulse;
 				mp->totalNormalImpulse = cp->totalNormalImpulse;
 
+				if ( impulseEvents && mp->totalNormalImpulse > 0.0f )
+				{
+					b3SetBit( impulseEventBitSet, contact->contactId );
+					hasImpulseEvents = true;
+				}
+
 				if ( checkHitEvents && flagged == false && mp->normalVelocity < negHitThreshold &&
 					 mp->totalNormalImpulse > 0.0f )
 				{
@@ -853,6 +862,7 @@ void b3StoreImpulses_Overflow( b3StepContext* context )
 	}
 
 	taskContext->hasHitEvents = hasHitEvents;
+	taskContext->hasImpulseEvents = hasImpulseEvents;
 }
 
 void b3PrepareContacts_Convex( b3SolverBlock block, b3StepContext* context )

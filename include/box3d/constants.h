@@ -55,9 +55,10 @@ B3_API float b3GetLengthUnitsPerMeter( void );
 /// configurations.
 #define B3_OVERLAP_SLOP ( 0.1f * B3_LINEAR_SLOP )
 
-/// Maximum number of simultaneous worlds that can be allocated
+/// Maximum number of simultaneous worlds that can be allocated. World storage is allocated in pages as worlds are
+/// created, so this costs nothing until used. Ids hold the world index in 16 bits, which caps it at 65534.
 #ifndef B3_MAX_WORLDS
-#define B3_MAX_WORLDS 128
+#define B3_MAX_WORLDS 65534
 #endif
 
 /// The maximum rotation of a body per time step. This limit is very large and is used

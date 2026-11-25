@@ -208,7 +208,8 @@ static int TestIsValid( void )
 	return 0;
 }
 
-#define WORLD_COUNT ( B3_MAX_WORLDS / 2 )
+// Enough worlds to fill several pages of 64, within a smaller B3_MAX_WORLDS
+#define WORLD_COUNT ( B3_MAX_WORLDS < 160 ? B3_MAX_WORLDS : 160 )
 
 int TestWorldRecycle( void )
 {
@@ -248,6 +249,66 @@ int TestWorldRecycle( void )
 			worldIds[j] = b3_nullWorldId;
 		}
 	}
+
+#if B3_MAX_WORLDS > 192
+	// Ids whose world page was never allocated (the loop fills the first three pages) are invalid, not a crash
+	ENSURE( b3World_IsValid( (b3WorldId){ B3_MAX_WORLDS, 0 } ) == false );
+	ENSURE( b3Body_IsValid( (b3BodyId){ 1, B3_MAX_WORLDS - 1, 0 } ) == false );
+	ENSURE( b3Shape_IsValid( (b3ShapeId){ 1, B3_MAX_WORLDS - 1, 0 } ) == false );
+	ENSURE( b3Joint_IsValid( (b3JointId){ 1, B3_MAX_WORLDS - 1, 0 } ) == false );
+	ENSURE( b3Contact_IsValid( (b3ContactId){ 1, B3_MAX_WORLDS - 1, 0, 0 } ) == false );
+#endif
+
+	return 0;
+}
+
+static int s_assertCount;
+
+static int CountingAssert( const char* condition, const char* fileName, int lineNumber )
+{
+	(void)condition;
+	(void)fileName;
+	(void)lineNumber;
+	++s_assertCount;
+	return 0;
+}
+
+// Box3D's default handler: report and break
+static int BreakingAssert( const char* condition, const char* fileName, int lineNumber )
+{
+	printf( "BOX3D ASSERTION: %s, %s, line %d\n", condition, fileName, lineNumber );
+	return 1;
+}
+
+static int TestDestroyWorldTwice( void )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	int liveCount = b3GetWorldCount();
+
+	b3DestroyWorld( worldId );
+	ENSURE( b3GetWorldCount() == liveCount - 1 );
+
+	// The second destroy is refused: the slot is not freed again and the count does not change
+	s_assertCount = 0;
+	b3SetAssertFcn( CountingAssert );
+	b3DestroyWorld( worldId );
+	b3SetAssertFcn( BreakingAssert );
+	ENSURE( b3GetWorldCount() == liveCount - 1 );
+#if !defined( NDEBUG ) || defined( B3_ENABLE_ASSERT )
+	ENSURE( s_assertCount == 1 );
+#endif
+
+	// Had the slot been freed twice, these two worlds would share it
+	b3WorldId worldIdA = b3CreateWorld( &worldDef );
+	b3WorldId worldIdB = b3CreateWorld( &worldDef );
+	ENSURE( worldIdA.index1 != worldIdB.index1 );
+	ENSURE( b3World_IsValid( worldIdA ) && b3World_IsValid( worldIdB ) );
+	ENSURE( b3GetWorldCount() == liveCount + 1 );
+
+	b3DestroyWorld( worldIdB );
+	b3DestroyWorld( worldIdA );
+	ENSURE( b3GetWorldCount() == liveCount - 1 );
 
 	return 0;
 }
@@ -2067,6 +2128,7 @@ int WorldTest( void )
 	RUN_SUBTEST( DestroyAllBodiesWorld );
 	RUN_SUBTEST( TestIsValid );
 	RUN_SUBTEST( TestWorldRecycle );
+	RUN_SUBTEST( TestDestroyWorldTwice );
 	RUN_SUBTEST( TestWorldCoverage );
 	RUN_SUBTEST( TestExplosion );
 	RUN_SUBTEST( TestSensor );

@@ -1,4 +1,22 @@
-# Box3D
+# Box3D Fork
+
+Forked to add some features and bug fixes for [Houdini Box3D](https://github.com/MysteryPancake/Houdini-Box3D).
+
+### Changes since upstream main
+
+- Weld joints are solved with SIMD, several joints per lane. A graph color that holds only weld joints is solved from a compact per-step array.
+- Bodies joined by a joint with `collideConnected` false are looked up in a hash set when the broad phase makes pairs, instead of walking the body's joint list.
+- `b3BodyMoveEvent` carries the body's linear and angular velocity at the end of the step (zero for a body that fell asleep), so the application need not call `b3Body_GetLinearVelocity` and `b3Body_GetAngularVelocity` for every moved body.
+- Contact impulse events (`b3World_EnableContactImpulseEvents`, off by default): after each step `b3World_GetContactEvents` also lists every manifold point in the awake set that carried normal impulse, with both bodies, their user data and awake state.
+- `b3Joint_GetConstraintImpulse` returns a weld joint's impulse over the whole step (the sum of each substep's final impulse), not the last substep's alone, so a weld's load over a step can be read as impulse / dt. Other joint types return zero.
+- A triangle mesh on a moving kinematic body collides with dynamic bodies it was not already touching. The mesh contact's triangle cache kept its query bounds in world space and skipped the query while the dynamic shape stayed inside them, so it never saw the mesh move.
+- `b3Body_SetType` on a body with a compound or height field shape no longer leaves the world locked. The call is still refused, and the world stays usable.
+- The spherical joint's cone limit can be elliptical: `b3SphericalJointDef::coneAngleY` and `b3SphericalJoint_SetConeLimits` give the swing toward frame A's y-axis apart from the x-axis. A cone with one angle zero holds that side, so the joint can act as a hinge.
+- `b3World_BeginBulkCreate` / `b3World_EndBulkCreate`: the broad-phase proxies of the bodies created between the two calls are put in their trees in one build at the end, instead of one insertion each. Creating a large world is faster and its tree is better built.
+- `b3Shape_ComputeWind` returns the force and torque `b3Shape_ApplyWind` would apply, without applying it, waking the body or recording the call, so it can be called from several threads at once while no thread changes the world. Both functions refuse a negative `maxSpeed`.
+- World storage is allocated in pages of 64 as worlds are created, instead of a static array of `B3_MAX_WORLDS` worlds, and `B3_MAX_WORLDS` defaults to 65534 (the 16-bit id limit). A list of free slots costs two bytes per possible world.
+
+Notes for agents working in this repository are in [CLAUDE.md](CLAUDE.md).
 
 [![Build Status](https://github.com/erincatto/box3d/actions/workflows/build.yml/badge.svg)](https://github.com/erincatto/box3d/actions)
 [![CLA assistant](https://cla-assistant.io/readme/badge/erincatto/box3d)](https://cla-assistant.io/erincatto/box3d)
