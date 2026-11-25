@@ -223,9 +223,11 @@ void b3SolveParallelJoint( b3JointSim* base, b3StepContext* context )
 			-massScale * sol.y - impulseScale * oldImpulse.y,
 		};
 		joint->perpImpulse = (b3Vec2){ oldImpulse.x + deltaImpulse.x, oldImpulse.y + deltaImpulse.y };
-		if ( b3LengthSquared2( joint->perpImpulse ) > maxImpulse * maxImpulse )
+		// The axes are half length (less when tilted), so cap the angular impulse they give, not perpImpulse
+		b3Vec3 totalImpulse = b3Blend2( joint->perpImpulse.x, perpAxisX, joint->perpImpulse.y, perpAxisY );
+		if ( b3LengthSquared( totalImpulse ) > maxImpulse * maxImpulse )
 		{
-			float s = maxImpulse / b3Length2( joint->perpImpulse );
+			float s = maxImpulse / b3Length( totalImpulse );
 			joint->perpImpulse = (b3Vec2){ s * joint->perpImpulse.x, s * joint->perpImpulse.y };
 		}
 

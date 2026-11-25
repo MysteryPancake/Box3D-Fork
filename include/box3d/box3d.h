@@ -82,6 +82,16 @@ B3_API b3SensorEvents b3World_GetSensorEvents( b3WorldId worldId );
 /// reference to this data.
 B3_API b3ContactEvents b3World_GetContactEvents( b3WorldId worldId );
 
+/// Report an impulse event for every manifold point in the awake set that carries normal impulse, so an application
+/// that reads every contact's impulse each step need not walk the bodies' contact lists. Off by default. The
+/// events are available after each step, with the other contact events.
+B3_API void b3World_EnableContactImpulseEvents( b3WorldId worldId, bool flag );
+
+/// Bodies created between these two calls get their broad-phase proxies in one build at the end instead of one
+/// insertion each. Meanwhile nothing may query the world; moving or destroying a proxy puts them in first.
+B3_API void b3World_BeginBulkCreate( b3WorldId worldId );
+B3_API void b3World_EndBulkCreate( b3WorldId worldId );
+
 /// Get the joint events for the current time step. The event data is transient. Do not store a
 /// reference to this data.
 B3_API b3JointEvents b3World_GetJointEvents( b3WorldId worldId );
@@ -1126,6 +1136,13 @@ B3_API b3Vec3 b3Shape_GetClosestPoint( b3ShapeId shapeId, b3Vec3 target );
 /// @param wake should this wake the body
 B3_API void b3Shape_ApplyWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, float maxSpeed, bool wake );
 
+/// Compute the wind force b3Shape_ApplyWind would apply, without applying it. The parameters are those of
+/// b3Shape_ApplyWind. A sleeping body is treated as at rest. The result is zero for a shape that b3Shape_ApplyWind
+/// ignores: one that is not a sphere, capsule or hull, or is on a body that is not dynamic or is disabled.
+/// This does not change the world, so it may be called from several threads at once while no thread changes the
+/// world, and outside b3World_Step.
+B3_API b3WindForce b3Shape_ComputeWind( b3ShapeId shapeId, b3Vec3 wind, float drag, float lift, float maxSpeed );
+
 /** @} */ // shape
 
 /**
@@ -1719,11 +1736,19 @@ B3_API void b3SphericalJoint_EnableConeLimit( b3JointId jointId, bool enableLimi
 /// Is the spherical joint cone limit enabled?
 B3_API bool b3SphericalJoint_IsConeLimitEnabled( b3JointId jointId );
 
-/// Get the spherical joint cone limit in radians
+/// Get the spherical joint cone limit in radians. For an elliptical cone, the limit toward frame A's x-axis
+/// (b3SphericalJoint_GetConeLimitY has the other).
 B3_API float b3SphericalJoint_GetConeLimit( b3JointId jointId );
 
 /// Set the spherical joint limits in radians
 B3_API void b3SphericalJoint_SetConeLimit( b3JointId jointId, float angleRadians );
+
+/// Set an elliptical cone limit in radians: the largest swing of frame B's z-axis toward frame A's x-axis and
+/// toward its y-axis. Equal angles give a round cone.
+B3_API void b3SphericalJoint_SetConeLimits( b3JointId jointId, float angleX, float angleY );
+
+/// Get the spherical joint cone limit toward frame A's y-axis in radians. Equal to the cone limit for a round cone.
+B3_API float b3SphericalJoint_GetConeLimitY( b3JointId jointId );
 
 /// Get the spherical joint current cone angle in radians.
 B3_API float b3SphericalJoint_GetConeAngle( b3JointId jointId );

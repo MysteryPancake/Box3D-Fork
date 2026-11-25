@@ -1006,6 +1006,161 @@ static int ShapeApplyWindWakeTest( void )
 	return 0;
 }
 
+// Two identical moving bodies: one takes b3Shape_ApplyWind, the other the force and torque b3Shape_ComputeWind gave
+// before it. They must move alike. A lone sphere's center of mass is its center, so it takes no torque.
+static int CheckComputeWindMatchesApply( b3WorldId worldId, int shapeType )
+{
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.rotation = b3MakeQuatFromAxisAngle( b3Normalize( (b3Vec3){ 1.0f, 2.0f, 0.5f } ), 0.7f );
+
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BoxHull boxHull = b3MakeBoxHull( 0.5f, 0.1f, 0.3f );
+	b3Sphere sphere = { { 0.2f, 0.1f, 0.0f }, 0.3f };
+	b3Capsule capsule = { { -0.4f, 0.0f, 0.1f }, { 0.4f, 0.1f, 0.0f }, 0.15f };
+
+	b3BodyId bodyIds[2];
+	b3ShapeId shapeIds[2];
+	for ( int i = 0; i < 2; ++i )
+	{
+		bodyDef.position = (b3Pos){ 20.0f * i, 0.0f, 0.0f };
+		bodyIds[i] = b3CreateBody( worldId, &bodyDef );
+		b3Body_SetLinearVelocity( bodyIds[i], (b3Vec3){ 1.0f, -2.0f, 0.5f } );
+		b3Body_SetAngularVelocity( bodyIds[i], (b3Vec3){ 0.5f, 1.5f, -1.0f } );
+		if ( shapeType == b3_hullShape )
+		{
+			shapeIds[i] = b3CreateHullShape( bodyIds[i], &shapeDef, &boxHull.base );
+		}
+		else if ( shapeType == b3_sphereShape )
+		{
+			shapeIds[i] = b3CreateSphereShape( bodyIds[i], &shapeDef, &sphere );
+		}
+		else
+		{
+			shapeIds[i] = b3CreateCapsuleShape( bodyIds[i], &shapeDef, &capsule );
+		}
+	}
+
+	b3Vec3 wind = { 6.0f, 1.0f, -2.0f };
+	float drag = 1.0f, lift = 0.8f, maxSpeed = 10.0f;
+	b3WindForce windForce = b3Shape_ComputeWind( shapeIds[1], wind, drag, lift, maxSpeed );
+	ENSURE( b3Length( windForce.force ) > 0.0f );
+	ENSURE( ( b3Length( windForce.torque ) > 0.0f ) == ( shapeType != b3_sphereShape ) );
+
+	// Computing changes nothing
+	b3WindForce again = b3Shape_ComputeWind( shapeIds[1], wind, drag, lift, maxSpeed );
+	ENSURE( b3Length( b3Sub( again.force, windForce.force ) ) == 0.0f );
+	ENSURE( b3Length( b3Sub( again.torque, windForce.torque ) ) == 0.0f );
+
+	b3Shape_ApplyWind( shapeIds[0], wind, drag, lift, maxSpeed, true );
+	b3Body_ApplyForceToCenter( bodyIds[1], windForce.force, true );
+	b3Body_ApplyTorque( bodyIds[1], windForce.torque, true );
+
+	b3World_Step( worldId, 1.0f / 60.0f, 4 );
+
+	b3Vec3 v0 = b3Body_GetLinearVelocity( bodyIds[0] );
+	b3Vec3 v1 = b3Body_GetLinearVelocity( bodyIds[1] );
+	b3Vec3 w0 = b3Body_GetAngularVelocity( bodyIds[0] );
+	b3Vec3 w1 = b3Body_GetAngularVelocity( bodyIds[1] );
+	ENSURE_SMALL( b3Length( b3Sub( v0, v1 ) ), 1e-5f );
+	ENSURE_SMALL( b3Length( b3Sub( w0, w1 ) ), 1e-5f );
+	return 0;
+}
+
+// Wind on resting bodies, worked by hand: force = 0.5 * air density * projected area * speed^2
+static int CheckWindKnownValues( b3WorldId worldId, int unused )
+{
+	B3_UNUSED( unused );
+	float lengthUnits = b3GetLengthUnitsPerMeter();
+	float airDensity = 1.2250f / ( lengthUnits * lengthUnits * lengthUnits );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+
+	// A sphere sees its disc. The wind speed of 20 is capped at 10, and lift does nothing.
+	b3BodyId sphereBodyId = b3CreateBody( worldId, &bodyDef );
+	b3Sphere sphere = { { 0.0f, 0.0f, 0.0f }, 0.3f };
+	b3ShapeId sphereId = b3CreateSphereShape( sphereBodyId, &shapeDef, &sphere );
+	b3WindForce windForce = b3Shape_ComputeWind( sphereId, (b3Vec3){ 20.0f, 0.0f, 0.0f }, 1.0f, 0.5f, 10.0f );
+	b3Vec3 expected = { 0.5f * airDensity * B3_PI * 0.09f * 100.0f, 0.0f, 0.0f };
+	ENSURE_SMALL( b3Length( b3Sub( windForce.force, expected ) ), 1e-5f * b3Length( expected ) );
+
+	// A capsule at 45 degrees to the wind in the xy-plane: area pi r^2 + 2 r |d x wind direction|, where the cross
+	// product's length is 0.6, and lift along (0, -0.5, 0) for this tilt.
+	bodyDef.position = (b3Pos){ 5.0f, 0.0f, 0.0f };
+	b3BodyId capsuleBodyId = b3CreateBody( worldId, &bodyDef );
+	b3Capsule capsule = { { -0.3f, -0.3f, 0.0f }, { 0.3f, 0.3f, 0.0f }, 0.1f };
+	b3ShapeId capsuleId = b3CreateCapsuleShape( capsuleBodyId, &shapeDef, &capsule );
+	float lift = 0.8f;
+	windForce = b3Shape_ComputeWind( capsuleId, (b3Vec3){ 5.0f, 0.0f, 0.0f }, 1.0f, lift, 10.0f );
+	float area = B3_PI * 0.01f + 2.0f * 0.1f * 0.6f;
+	float magnitude = 0.5f * airDensity * area * 25.0f;
+	expected = (b3Vec3){ magnitude, -0.5f * lift * magnitude, 0.0f };
+	ENSURE_SMALL( b3Length( b3Sub( windForce.force, expected ) ), 1e-5f * b3Length( expected ) );
+	return 0;
+}
+
+// A sleeping body is treated as at rest and stays asleep. Static, kinematic and disabled bodies take no wind.
+static int CheckWindBodyStates( b3WorldId worldId, int unused )
+{
+	B3_UNUSED( unused );
+	b3BoxHull boxHull = b3MakeBoxHull( 0.25f, 0.25f, 0.25f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3Vec3 wind = { 20.0f, 0.0f, 0.0f };
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.isAwake = false;
+	b3BodyId sleeperId = b3CreateBody( worldId, &bodyDef );
+	b3ShapeId sleeperShapeId = b3CreateHullShape( sleeperId, &shapeDef, &boxHull.base );
+	ENSURE( b3Body_IsAwake( sleeperId ) == false );
+	b3WindForce windForce = b3Shape_ComputeWind( sleeperShapeId, wind, 1.0f, 0.0f, 100.0f );
+	ENSURE( windForce.force.x > 0.0f );
+	ENSURE( b3Body_IsAwake( sleeperId ) == false );
+
+	b3BodyType types[3] = { b3_staticBody, b3_kinematicBody, b3_dynamicBody };
+	for ( int i = 0; i < 3; ++i )
+	{
+		bodyDef = b3DefaultBodyDef();
+		bodyDef.type = types[i];
+		bodyDef.position = (b3Pos){ 5.0f * ( i + 1 ), 0.0f, 0.0f };
+		b3BodyId bodyId = b3CreateBody( worldId, &bodyDef );
+		b3ShapeId shapeId = b3CreateHullShape( bodyId, &shapeDef, &boxHull.base );
+		if ( types[i] == b3_dynamicBody )
+		{
+			b3Body_Disable( bodyId );
+		}
+
+		windForce = b3Shape_ComputeWind( shapeId, wind, 1.0f, 0.0f, 100.0f );
+		ENSURE( b3Length( windForce.force ) == 0.0f );
+		ENSURE( b3Length( windForce.torque ) == 0.0f );
+		ENSURE( b3Body_IsEnabled( bodyId ) == ( types[i] != b3_dynamicBody ) );
+	}
+
+	return 0;
+}
+
+// Runs a check in a new world without gravity and destroys the world whether or not the check passes
+static int RunInWindWorld( int ( *check )( b3WorldId, int ), int arg )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = b3Vec3_zero;
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	int result = check( worldId, arg );
+	b3DestroyWorld( worldId );
+	return result;
+}
+
+static int ShapeComputeWindTest( void )
+{
+	ENSURE( RunInWindWorld( CheckComputeWindMatchesApply, b3_hullShape ) == 0 );
+	ENSURE( RunInWindWorld( CheckComputeWindMatchesApply, b3_sphereShape ) == 0 );
+	ENSURE( RunInWindWorld( CheckComputeWindMatchesApply, b3_capsuleShape ) == 0 );
+	ENSURE( RunInWindWorld( CheckWindKnownValues, 0 ) == 0 );
+	ENSURE( RunInWindWorld( CheckWindBodyStates, 0 ) == 0 );
+	return 0;
+}
+
 static int CheckShapeCentroid( b3ShapeId shapeId, b3Vec3 expected )
 {
 	b3World* world = b3GetWorld( shapeId.world0 );
@@ -1101,6 +1256,7 @@ int ShapeTest( void )
 	RUN_SUBTEST( ShapeNameTest );
 	RUN_SUBTEST( ShapeFlagsTest );
 	RUN_SUBTEST( ShapeApplyWindWakeTest );
+	RUN_SUBTEST( ShapeComputeWindTest );
 	RUN_SUBTEST( ShapeSetGeometryCentroidTest );
 	RUN_SUBTEST( ShapeMaterialRecycleTest );
 	// RUN_SUBTEST( PointInShapeTest );

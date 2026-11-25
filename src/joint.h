@@ -266,6 +266,7 @@ typedef struct b3SphericalJoint
 	float lowerTwistImpulse;
 	float upperTwistImpulse;
 	float swingImpulse;
+	float swingImpulseY;
 	float hertz;
 	float dampingRatio;
 	float maxMotorTorque;
@@ -273,6 +274,7 @@ typedef struct b3SphericalJoint
 	float lowerTwistAngle;
 	float upperTwistAngle;
 	float coneAngle;
+	float coneAngleY;
 	b3Quat targetRotation;
 
 	int indexA;
@@ -280,6 +282,7 @@ typedef struct b3SphericalJoint
 	b3Transform frameA;
 	b3Transform frameB;
 	b3Vec3 deltaCenter;
+	// An elliptical or box cone: the swing rows' summed impulse (spherical_joint.c, "Elliptical cones")
 	b3Vec3 swingAxis;
 	b3Vec3 twistJacobian;
 
@@ -437,6 +440,7 @@ b3Vec3 b3GetParallelJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetPrismaticJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetRevoluteJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetSphericalJointTorque( b3World* world, b3JointSim* base );
+float b3GetSphericalConeViolation( const b3SphericalJoint* joint, b3Quat relQ );
 b3Vec3 b3GetWeldJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetWheelJointTorque( b3World* world, b3JointSim* base );
 
