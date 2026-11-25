@@ -82,6 +82,16 @@ B3_API b3SensorEvents b3World_GetSensorEvents( b3WorldId worldId );
 /// reference to this data.
 B3_API b3ContactEvents b3World_GetContactEvents( b3WorldId worldId );
 
+/// Report an impulse event for every manifold point in the awake set that carries normal impulse, so an application
+/// that reads every contact's impulse each step need not walk the bodies' contact lists. Off by default. The
+/// events are available after each step, with the other contact events.
+B3_API void b3World_EnableContactImpulseEvents( b3WorldId worldId, bool flag );
+
+/// Bodies created between these two calls get their broad-phase proxies in one build at the end instead of one
+/// insertion each. Meanwhile nothing may query the world; moving or destroying a proxy puts them in first.
+B3_API void b3World_BeginBulkCreate( b3WorldId worldId );
+B3_API void b3World_EndBulkCreate( b3WorldId worldId );
+
 /// Get the joint events for the current time step. The event data is transient. Do not store a
 /// reference to this data.
 B3_API b3JointEvents b3World_GetJointEvents( b3WorldId worldId );
@@ -1188,6 +1198,11 @@ B3_API b3Vec3 b3Joint_GetConstraintForce( b3JointId jointId );
 
 /// Get the current constraint torque for this joint
 B3_API b3Vec3 b3Joint_GetConstraintTorque( b3JointId jointId );
+
+/// Get the impulse (N*s) and angular impulse (N*m*s) a weld joint applied over the last step: the sum over all
+/// its substeps. The constraint force and torque are the last substep's alone, which misses what an impact in an
+/// earlier substep did. Zero for the other joint types.
+B3_API void b3Joint_GetConstraintImpulse( b3JointId jointId, b3Vec3* linear, b3Vec3* angular );
 
 /// Get the current linear separation error for this joint. Does not consider admissible movement.
 /// Usually in meters.

@@ -2035,7 +2035,7 @@ static void b3BuildTree( b3DynamicTree* tree, int leafCount )
 // Rebuild the stale parts of the tree. The entire tree is put into DFS order. This makes
 // refitting much faster. This is done async with threading, so the cost is hidden.
 // Not safe to access tree during this operation.
-int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
+static int b3RebuildWithLeaves( b3DynamicTree* tree, bool fullBuild, const b3TreeNode* extraLeaves, int extraCount )
 {
 	int proxyCount = tree->proxyCount;
 	if ( proxyCount == 0 )
@@ -2093,7 +2093,11 @@ int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
 	int leafCount = 0;
 	int stack[B3_TREE_STACK_SIZE];
 	int stackCount = 0;
-	if ( b3IsLeaf( root ) == false && ( fullBuild || b3IsNodeMoved( root ) ) )
+	if ( proxyCount == extraCount )
+	{
+		// Only the new leaves: the tree is empty
+	}
+	else if ( b3IsLeaf( root ) == false && ( fullBuild || b3IsNodeMoved( root ) ) )
 	{
 		stack[stackCount++] = b3GetLeftChild( root );
 	}
@@ -2143,6 +2147,18 @@ int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
 		}
 	}
 
+	for ( int i = 0; i < extraCount; ++i )
+	{
+		leafIndices[leafCount] = leafCount;
+		leaves[leafCount] = extraLeaves[i];
+#if B3_TREE_HEURISTIC == 0
+		leafCenters[leafCount] = b3AABB_Center( extraLeaves[i].aabb );
+#else
+		leafBoxes[leafCount] = extraLeaves[i].aabb;
+#endif
+		leafCount += 1;
+	}
+
 	B3_ASSERT( 0 < leafCount && leafCount <= proxyCount );
 
 	b3BuildTree( tree, leafCount );
@@ -2160,6 +2176,58 @@ int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
 	}
 
 	return leafCount;
+}
+
+int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
+{
+	return b3RebuildWithLeaves( tree, fullBuild, NULL, 0 );
+}
+
+// Bulk creation. A proxy is allocated now and its leaf is kept in `pending`; the leaves are put in the tree
+// together by b3DynamicTree_InsertPending, one full build instead of one insertion each.
+int b3DynamicTree_CreateDeferredProxy( b3DynamicTree* tree, b3AABB aabb, uint64_t categoryBits, uint64_t userData, bool markMoved,
+									   b3PendingLeaves* pending )
+{
+	int proxyId = b3AllocateProxy( tree );
+	b3TreeProxy* proxy = tree->proxies + proxyId;
+	proxy->categoryBits = categoryBits;
+	proxy->userData = userData;
+
+	if ( pending->count == pending->capacity )
+	{
+		int oldCapacity = pending->capacity;
+		pending->capacity = oldCapacity == 0 ? 1024 : oldCapacity + ( oldCapacity >> 1 );
+		pending->leaves = B3_GROW_ZERO( pending->leaves, oldCapacity, pending->capacity );
+	}
+	pending->leaves[pending->count++] = b3MakeLeafNode( aabb, proxyId, userData, markMoved );
+	return proxyId;
+}
+
+void b3DynamicTree_InsertPending( b3DynamicTree* tree, b3PendingLeaves* pending )
+{
+	int count = pending->count;
+	if ( count > 0 )
+	{
+		// Room for the 2n nodes of the built tree (the root's empty sibling included)
+		int need = 2 * tree->proxyCount + 2;
+		if ( tree->nodeCapacity < need )
+		{
+			int oldCapacity = tree->nodeCapacity;
+			int newCapacity = need + ( need & 1 );
+			tree->nodes = B3_GROW_ZERO( tree->nodes, oldCapacity, newCapacity );
+			tree->parents = B3_GROW_ZERO( tree->parents, oldCapacity, newCapacity );
+			tree->nodeCapacity = newCapacity;
+			b3Free( tree->swapNodes, oldCapacity * sizeof( b3TreeNode ) );
+			tree->swapNodes = NULL;
+		}
+
+		b3RebuildWithLeaves( tree, true, pending->leaves, count );
+	}
+
+	b3Free( pending->leaves, pending->capacity * sizeof( b3TreeNode ) );
+	pending->leaves = NULL;
+	pending->count = 0;
+	pending->capacity = 0;
 }
 
 // Set the moved flag on the ancestors of the proxy. Serial use case.
