@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "bitset.h"
 #include "math_internal.h"
 #include "solver.h"
 
@@ -266,6 +267,7 @@ typedef struct b3SphericalJoint
 	float lowerTwistImpulse;
 	float upperTwistImpulse;
 	float swingImpulse;
+	float swingImpulseY;
 	float hertz;
 	float dampingRatio;
 	float maxMotorTorque;
@@ -273,6 +275,7 @@ typedef struct b3SphericalJoint
 	float lowerTwistAngle;
 	float upperTwistAngle;
 	float coneAngle;
+	float coneAngleY;
 	b3Quat targetRotation;
 
 	int indexA;
@@ -280,6 +283,7 @@ typedef struct b3SphericalJoint
 	b3Transform frameA;
 	b3Transform frameB;
 	b3Vec3 deltaCenter;
+	// An elliptical or box cone: the swing rows' summed impulse (spherical_joint.c, "Elliptical cones")
 	b3Vec3 swingAxis;
 	b3Vec3 twistJacobian;
 
@@ -305,6 +309,11 @@ typedef struct b3WeldJoint
 	b3Softness angularSpring;
 	b3Vec3 linearImpulse;
 	b3Vec3 angularImpulse;
+
+	// The impulse applied over the whole step: the sum of each substep's final impulse (after relax).
+	// linearImpulse alone is the last substep's.
+	b3Vec3 stepLinearImpulse;
+	b3Vec3 stepAngularImpulse;
 
 	int indexA;
 	int indexB;
@@ -412,6 +421,66 @@ void b3PrepareJoint( b3JointSim* joint, b3StepContext* context );
 void b3WarmStartJoint( b3JointSim* joint, b3StepContext* context );
 void b3SolveJoint( b3JointSim* joint, b3StepContext* context, bool useBias );
 
+// Wide weld joint solver. Joints in one batch must not share a dynamic body, so batches come from one graph color.
+// count is in [1, b3GetWeldJointBatchWidth()]. Unused lanes are ignored.
+int b3GetWeldJointBatchWidth( b3StepContext* context );
+void b3WarmStartWeldJoints_Wide( b3JointSim* const* joints, int count, b3StepContext* context );
+void b3SolveWeldJoints_Wide( b3JointSim* const* joints, int count, b3StepContext* context, bool useBias );
+
+// Adds a weld joint's impulse after a substep's relax to its step total; other joints are left alone.
+void b3AccumulateJointImpulse( b3JointSim* joint );
+void b3WarmStartWeldJointsW4( b3JointSim* const* joints, int count, b3StepContext* context );
+void b3SolveWeldJointsW4( b3JointSim* const* joints, int count, b3StepContext* context, bool useBias );
+void b3WarmStartWeldJointsW8( b3JointSim* const* joints, int count, b3StepContext* context );
+void b3SolveWeldJointsW8( b3JointSim* const* joints, int count, b3StepContext* context, bool useBias );
+
+// Compact weld groups for graph colors that hold only weld joints. Joint i of the color is lane
+// i % width of group i / width. See weld_joint_wide.inl.
+int b3GetWeldGroupByteCount( b3StepContext* context );
+void b3WarmStartWeldGroups_Wide( void* groups, int startGroup, int groupCount, b3StepContext* context );
+void b3SolveWeldGroups_Wide( void* groups, b3JointSim* joints, int jointCount, int startGroup, int groupCount,
+							 b3StepContext* context, bool useBias, b3BitSet* jointStateBitSet );
+void b3StoreWeldGroups_Wide( void* groups, b3JointSim* joints, int jointCount, int startGroup, int groupCount,
+							 b3StepContext* context );
+int b3GetWeldGroupByteCountW4( void );
+void b3WarmStartWeldGroupsW4( void* groups, int startGroup, int groupCount, b3StepContext* context );
+void b3SolveWeldGroupsW4( void* groups, b3JointSim* joints, int jointCount, int startGroup, int groupCount,
+						  b3StepContext* context, bool useBias, b3BitSet* jointStateBitSet );
+void b3StoreWeldGroupsW4( void* groups, b3JointSim* joints, int jointCount, int startGroup, int groupCount );
+int b3GetWeldGroupByteCountW8( void );
+void b3WarmStartWeldGroupsW8( void* groups, int startGroup, int groupCount, b3StepContext* context );
+void b3SolveWeldGroupsW8( void* groups, b3JointSim* joints, int jointCount, int startGroup, int groupCount,
+						  b3StepContext* context, bool useBias, b3BitSet* jointStateBitSet );
+void b3StoreWeldGroupsW8( void* groups, b3JointSim* joints, int jointCount, int startGroup, int groupCount );
+
+// Everything the wide weld prepare needs for one joint, read from the joint and its two bodies.
+typedef struct b3WeldPrepareLane
+{
+	int indexA, indexB;
+	float invMassA, invMassB;
+	b3Matrix3 invIA, invIB;
+	b3Quat bodyQA, bodyQB;
+	b3Vec3 localCenterA, localCenterB;
+	b3Vec3 deltaCenter;
+	b3Transform localFrameA, localFrameB;
+	float constraintHertz, constraintDampingRatio;
+	float linearHertz, linearDampingRatio;
+	float angularHertz, angularDampingRatio;
+	b3Vec3 linearImpulse, angularImpulse;
+	bool hasThreshold;
+} b3WeldPrepareLane;
+
+// Prepare group g of a pure weld color and write it into the compact weld groups. Replaces b3PrepareJoint for
+// those joints. The joint sims are only read, so their prepared fields are not updated.
+void b3PrepareWeldGroup_Wide( void* groups, b3JointSim* joints, int jointCount, int group, b3StepContext* context );
+void b3PrepareWeldGroupW4( void* groups, int group, const b3WeldPrepareLane* lanes, int laneCount, float h, float invH,
+						   bool enableWarmStarting );
+void b3PrepareWeldGroupW8( void* groups, int group, const b3WeldPrepareLane* lanes, int laneCount, float h, float invH,
+						   bool enableWarmStarting );
+
+// Flags the joint if its reaction is over a threshold. Call after a solve with bias.
+void b3CheckJointThresholds( b3JointSim* joint, b3StepContext* context, b3BitSet* jointStateBitSet );
+
 void b3PrepareJoints_Overflow( b3StepContext* context );
 void b3WarmStartJoints_Overflow( b3StepContext* context );
 void b3SolveJoints_Overflow( b3StepContext* context, bool useBias );
@@ -437,6 +506,7 @@ b3Vec3 b3GetParallelJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetPrismaticJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetRevoluteJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetSphericalJointTorque( b3World* world, b3JointSim* base );
+float b3GetSphericalConeViolation( const b3SphericalJoint* joint, b3Quat relQ );
 b3Vec3 b3GetWeldJointTorque( b3World* world, b3JointSim* base );
 b3Vec3 b3GetWheelJointTorque( b3World* world, b3JointSim* base );
 

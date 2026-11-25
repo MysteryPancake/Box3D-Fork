@@ -13,6 +13,275 @@
 // needed for dll export
 #include "box3d/box3d.h"
 
+// Elliptical cones
+//
+// The cone limits the swing of frame B's z-axis away from frame A's z-axis. Its tilt t is a vector in frame A's
+// xy-plane: the swing angle along the direction the axis leans. A round cone is |t| <= coneAngle, solved as upstream
+// does along the swing axis. An elliptical cone is (tx / coneAngle)^2 + (ty / coneAngleY)^2 <= 1, solved as one row
+// along the ellipse's normal where the tilt points. The normal of a narrow ellipse swings across it just outside its
+// tips, so one with the smaller angle under B3_BOX_CONE_RATIO of the larger is solved as a box, |tx| <= coneAngle and
+// |ty| <= coneAngleY, with a row per axis that holds the side the tilt is on. A box side under B3_CONE_LOCK_ANGLE is
+// held at zero both ways (a hinge). The box differs from the ellipse only near its corners.
+//
+// The rows are made again from the rotation at each warm start and solve (b3GetConeRows), so a row's direction and
+// its distance from the limit always agree; only the impulses are kept (swingImpulse, swingImpulseY), and the solve
+// leaves their sum in swingAxis for the joint's torque. An impulse is applied as -impulse * axis. A row's Jacobian is
+// exact: for B's z-axis z = (X, Y, Z) in frame A, rho = |(X, Y)|, d = (X, Y) / rho and the swing angle theta, the tilt
+// t = theta * d moves by dt = (Z * dot(d, dz) - rho * dZ) * d + (theta / rho) * dot(perp(d), dz) * perp(d). With
+// dz = cross(w, z), the rate of dot(n, t) is dot(cross(z, g), w) for the g that gathers those terms.
+
+#define B3_BOX_CONE_RATIO 0.25f
+#define B3_CONE_LOCK_ANGLE 0.01f
+
+typedef enum b3SphericalConeShape
+{
+	b3_roundCone,
+	b3_ellipticalCone,
+	b3_boxCone,
+} b3SphericalConeShape;
+
+static b3SphericalConeShape b3GetConeShape( const b3SphericalJoint* joint )
+{
+	float lower = b3MinFloat( joint->coneAngle, joint->coneAngleY );
+	float upper = b3MaxFloat( joint->coneAngle, joint->coneAngleY );
+	if ( lower == upper )
+	{
+		return b3_roundCone;
+	}
+
+	return lower < B3_BOX_CONE_RATIO * upper ? b3_boxCone : b3_ellipticalCone;
+}
+
+// A change of the cone's shape changes what its impulses mean: they start again
+static void b3SetConeAngles( b3SphericalJoint* joint, float angleX, float angleY )
+{
+	b3SphericalConeShape before = b3GetConeShape( joint );
+	joint->coneAngle = angleX;
+	joint->coneAngleY = angleY;
+	if ( b3GetConeShape( joint ) != before )
+	{
+		joint->swingImpulse = 0.0f;
+		joint->swingImpulseY = 0.0f;
+		joint->swingAxis = b3Vec3_zero;
+	}
+}
+
+typedef struct b3ConeTilt
+{
+	// Frame B's z-axis in frame A
+	b3Vec3 axis;
+
+	// Swing angle and the length of the axis in frame A's xy-plane
+	float angle;
+	float rho;
+
+	// The tilt: the swing angle along the direction the axis leans
+	float x, y;
+} b3ConeTilt;
+
+// relQ is frame B relative to frame A
+static b3ConeTilt b3GetConeTilt( b3Quat relQ )
+{
+	b3ConeTilt tilt;
+	tilt.axis = b3RotateVector( relQ, b3Vec3_axisZ );
+	tilt.rho = sqrtf( tilt.axis.x * tilt.axis.x + tilt.axis.y * tilt.axis.y );
+	tilt.angle = b3Atan2( tilt.rho, tilt.axis.z );
+	float scale = tilt.rho > FLT_EPSILON ? tilt.angle / tilt.rho : 1.0f;
+	tilt.x = scale * tilt.axis.x;
+	tilt.y = scale * tilt.axis.y;
+	return tilt;
+}
+
+// The cone's swing limit in the direction (dx, dy), a unit vector in frame A's xy-plane
+static float b3GetConeRadius( const b3SphericalJoint* joint, b3SphericalConeShape shape, float dx, float dy )
+{
+	float angleX = joint->coneAngle;
+	float angleY = joint->coneAngleY;
+	if ( shape == b3_roundCone )
+	{
+		return angleX;
+	}
+
+	if ( shape == b3_ellipticalCone )
+	{
+		float u = dx * angleY;
+		float v = dy * angleX;
+		float length = sqrtf( u * u + v * v );
+		return length > FLT_EPSILON ? angleX * angleY / length : angleX;
+	}
+
+	float radius = FLT_MAX;
+	if ( b3AbsFloat( dx ) > FLT_EPSILON )
+	{
+		radius = b3MinFloat( radius, angleX / b3AbsFloat( dx ) );
+	}
+	if ( b3AbsFloat( dy ) > FLT_EPSILON )
+	{
+		radius = b3MinFloat( radius, angleY / b3AbsFloat( dy ) );
+	}
+	return radius;
+}
+
+// The Jacobian, in frame A, of the tilt along n (a unit vector in frame A's xy-plane)
+static b3Vec3 b3GetConeRowJacobian( b3ConeTilt tilt, b3Vec3 n )
+{
+	if ( tilt.rho < 1.0e-4f )
+	{
+		// B's z-axis on frame A's: a turn about the in-plane axis perpendicular to n. Turned over (a swing near pi)
+		// the tilt has no direction to measure: no row.
+		return tilt.axis.z > 0.0f ? ( b3Vec3 ){ -n.y, n.x, 0.0f } : b3Vec3_zero;
+	}
+
+	float dx = tilt.axis.x / tilt.rho;
+	float dy = tilt.axis.y / tilt.rho;
+	float radial = n.x * dx + n.y * dy;
+	float tangential = n.y * dx - n.x * dy;
+	float scale = tilt.angle / tilt.rho;
+
+	b3Vec3 g;
+	g.x = radial * tilt.axis.z * dx - tangential * scale * dy;
+	g.y = radial * tilt.axis.z * dy + tangential * scale * dx;
+	g.z = -radial * tilt.rho;
+	return b3Cross( tilt.axis, g );
+}
+
+// The swing rows of an elliptical or box cone for the frames' rotations now
+typedef struct b3ConeRows
+{
+	// World axes: an impulse p is applied as -p * axis
+	b3Vec3 axisX, axisY;
+
+	// How far each row is from its limit, positive inside
+	float separationX, separationY;
+
+	// The side each row holds: 1 its positive side (impulse at least zero), -1 its negative side (at most zero),
+	// 0 both (a locked box side, held at zero)
+	float sideX, sideY;
+
+	int count;
+} b3ConeRows;
+
+static void b3SetBoxRow( float tilt, float limit, float* separation, float* side )
+{
+	if ( limit < B3_CONE_LOCK_ANGLE )
+	{
+		*side = 0.0f;
+		*separation = -tilt;
+	}
+	else if ( tilt >= 0.0f )
+	{
+		*side = 1.0f;
+		*separation = limit - tilt;
+	}
+	else
+	{
+		*side = -1.0f;
+		*separation = limit + tilt;
+	}
+}
+
+static b3ConeRows b3GetConeRows( const b3SphericalJoint* joint, b3SphericalConeShape shape, b3Quat quatA, b3Quat quatB )
+{
+	b3ConeRows rows = { 0 };
+	b3ConeTilt tilt = b3GetConeTilt( b3InvMulQuat( quatA, quatB ) );
+	float angleX = joint->coneAngle;
+	float angleY = joint->coneAngleY;
+
+	if ( shape == b3_ellipticalCone )
+	{
+		// The ellipse's normal where the tilt points, and the distance to the ellipse to first order:
+		// ( 1 - rho ) / |grad rho| for rho, the tilt measured in the cone's angles
+		float gx = tilt.x / ( angleX * angleX );
+		float gy = tilt.y / ( angleY * angleY );
+		float length = sqrtf( gx * gx + gy * gy );
+		b3Vec3 normal = b3Vec3_axisX;
+		rows.separationX = b3MinFloat( angleX, angleY );
+		if ( length > FLT_EPSILON )
+		{
+			normal = ( b3Vec3 ){ gx / length, gy / length, 0.0f };
+			float ex = tilt.x / angleX;
+			float ey = tilt.y / angleY;
+			float rho = sqrtf( ex * ex + ey * ey );
+			rows.separationX = ( 1.0f - rho ) * rho / length;
+		}
+
+		rows.axisX = b3RotateVector( quatA, b3GetConeRowJacobian( tilt, normal ) );
+		rows.sideX = 1.0f;
+		rows.count = 1;
+		return rows;
+	}
+
+	rows.axisX = b3RotateVector( quatA, b3GetConeRowJacobian( tilt, b3Vec3_axisX ) );
+	rows.axisY = b3RotateVector( quatA, b3GetConeRowJacobian( tilt, b3Vec3_axisY ) );
+	b3SetBoxRow( tilt.x, angleX, &rows.separationX, &rows.sideX );
+	b3SetBoxRow( tilt.y, angleY, &rows.separationY, &rows.sideY );
+	rows.count = 2;
+	return rows;
+}
+
+float b3GetSphericalConeViolation( const b3SphericalJoint* joint, b3Quat relQ )
+{
+	b3SphericalConeShape shape = b3GetConeShape( joint );
+	if ( shape == b3_roundCone )
+	{
+		float swingAngle = b3GetSwingAngle( relQ );
+		return b3MaxFloat( 0.0f, swingAngle - joint->coneAngle );
+	}
+
+	b3ConeTilt tilt = b3GetConeTilt( relQ );
+	if ( tilt.angle < FLT_EPSILON )
+	{
+		return 0.0f;
+	}
+
+	float radius = b3GetConeRadius( joint, shape, tilt.x / tilt.angle, tilt.y / tilt.angle );
+	return b3MaxFloat( 0.0f, tilt.angle - radius );
+}
+
+// A cone row: C = separation, with dC/dt = -dot( axis, cdot ). A row with a side holds C >= 0 on that side (its
+// impulse has the side's sign); a row without one holds C = 0.
+static void b3SolveConeRow( b3JointSim* base, b3StepContext* context, bool useBias, float separation, b3Vec3 axis,
+							float side, float* impulse, b3Matrix3 invInertiaSum, b3Vec3* cdot, b3Vec3* angularImpulse )
+{
+	b3Vec3 response = b3MulMV( invInertiaSum, axis );
+	float k = b3Dot( axis, response );
+	if ( k <= 0.0f )
+	{
+		return;
+	}
+
+	float mass = 1.0f / k;
+	float bias = 0.0f;
+	float massScale = 1.0f;
+	float impulseScale = 0.0f;
+	if ( side != 0.0f && separation > 0.0f )
+	{
+		// speculation
+		bias = separation * context->inv_h;
+	}
+	else if ( useBias )
+	{
+		bias = base->constraintSoftness.biasRate * separation;
+		massScale = base->constraintSoftness.massScale;
+		impulseScale = base->constraintSoftness.impulseScale;
+	}
+
+	// In the row's own sign, where the impulse that holds its side is positive
+	float sign = side < 0.0f ? -1.0f : 1.0f;
+	float rowCdot = -sign * b3Dot( *cdot, axis );
+	float oldImpulse = sign * *impulse;
+	float deltaImpulse = -massScale * mass * ( rowCdot + bias ) - impulseScale * oldImpulse;
+	if ( side != 0.0f )
+	{
+		deltaImpulse = b3MaxFloat( deltaImpulse, -oldImpulse );
+	}
+	*impulse = sign * ( oldImpulse + deltaImpulse );
+
+	float applied = sign * deltaImpulse;
+	*cdot = b3MulSub( *cdot, applied, response );
+	*angularImpulse = b3MulSub( *angularImpulse, applied, axis );
+}
+
 void b3SphericalJoint_EnableConeLimit( b3JointId jointId, bool enableLimit )
 {
 	b3World* world = b3GetWorld( jointId.world0 );
@@ -21,6 +290,11 @@ void b3SphericalJoint_EnableConeLimit( b3JointId jointId, bool enableLimit )
 	if ( enableLimit != base->sphericalJoint.enableConeLimit )
 	{
 		base->sphericalJoint.swingImpulse = 0.0f;
+		base->sphericalJoint.swingImpulseY = 0.0f;
+		if ( b3GetConeShape( &base->sphericalJoint ) != b3_roundCone )
+		{
+			base->sphericalJoint.swingAxis = b3Vec3_zero;
+		}
 	}
 	base->sphericalJoint.enableConeLimit = enableLimit;
 }
@@ -44,7 +318,24 @@ void b3SphericalJoint_SetConeLimit( b3JointId jointId, float angleRadians )
 	b3World* world = b3GetWorld( jointId.world0 );
 	B3_REC( world, SphericalJointSetConeLimit, jointId, angleRadians );
 	b3JointSim* base = b3GetJointSimCheckType( jointId, b3_sphericalJoint );
-	base->sphericalJoint.coneAngle = angleRadians;
+	b3SetConeAngles( &base->sphericalJoint, angleRadians, angleRadians );
+}
+
+void b3SphericalJoint_SetConeLimits( b3JointId jointId, float angleX, float angleY )
+{
+	B3_CHECK_INPUT( b3IsValidFloat( angleX ) && 0 <= angleX && angleX <= 0.5f * B3_PI );
+	B3_CHECK_INPUT( b3IsValidFloat( angleY ) && 0 <= angleY && angleY <= 0.5f * B3_PI );
+
+	b3World* world = b3GetWorld( jointId.world0 );
+	B3_REC( world, SphericalJointSetConeLimits, jointId, angleX, angleY );
+	b3JointSim* base = b3GetJointSimCheckType( jointId, b3_sphericalJoint );
+	b3SetConeAngles( &base->sphericalJoint, angleX, angleY );
+}
+
+float b3SphericalJoint_GetConeLimitY( b3JointId jointId )
+{
+	b3JointSim* base = b3GetJointSimCheckType( jointId, b3_sphericalJoint );
+	return base->sphericalJoint.coneAngleY;
 }
 
 float b3SphericalJoint_GetConeAngle( b3JointId jointId )
@@ -269,7 +560,15 @@ b3Vec3 b3GetSphericalJointTorque( b3World* world, b3JointSim* base )
 {
 	b3SphericalJoint* joint = &base->sphericalJoint;
 	b3Vec3 impulse = b3Add( joint->springImpulse, joint->motorImpulse );
-	impulse = b3MulSub( impulse, joint->swingImpulse, joint->swingAxis );
+	if ( joint->enableConeLimit && b3GetConeShape( joint ) != b3_roundCone )
+	{
+		// The solve leaves the swing rows' summed impulse here
+		impulse = b3Sub( impulse, joint->swingAxis );
+	}
+	else
+	{
+		impulse = b3MulSub( impulse, joint->swingImpulse, joint->swingAxis );
+	}
 	impulse = b3MulAdd( impulse, joint->lowerTwistImpulse - joint->upperTwistImpulse, joint->twistJacobian );
 	return b3MulSV( world->inv_h, impulse );
 }
@@ -335,11 +634,14 @@ void b3PrepareSphericalJoint( b3JointSim* base, b3StepContext* context )
 
 	if ( joint->enableConeLimit )
 	{
-		// Swing axis may be zero
-		b3Vec3 swingAxis = b3Normalize( b3Cross( coneAxis, twistAxis ) );
-		float k = b3Dot( swingAxis, b3MulMV( invInertiaSum, swingAxis ) );
-		joint->swingMass = k > 0.0f ? 1.0f / k : 0.0f;
-		joint->swingAxis = swingAxis;
+		if ( b3GetConeShape( joint ) == b3_roundCone )
+		{
+			// Swing axis may be zero
+			b3Vec3 swingAxis = b3Normalize( b3Cross( coneAxis, twistAxis ) );
+			float k = b3Dot( swingAxis, b3MulMV( invInertiaSum, swingAxis ) );
+			joint->swingMass = k > 0.0f ? 1.0f / k : 0.0f;
+			joint->swingAxis = swingAxis;
+		}
 	}
 
 	if ( joint->enableTwistLimit )
@@ -373,6 +675,7 @@ void b3PrepareSphericalJoint( b3JointSim* base, b3StepContext* context )
 		joint->motorImpulse = b3Vec3_zero;
 		joint->springImpulse = b3Vec3_zero;
 		joint->swingImpulse = 0.0f;
+		joint->swingImpulseY = 0.0f;
 		joint->lowerTwistImpulse = 0.0f;
 		joint->upperTwistImpulse = 0.0f;
 	}
@@ -381,8 +684,16 @@ void b3PrepareSphericalJoint( b3JointSim* base, b3StepContext* context )
 		joint->motorImpulse = b3Vec3_zero;
 		joint->springImpulse = b3Vec3_zero;
 		joint->swingImpulse = 0.0f;
+		joint->swingImpulseY = 0.0f;
 		joint->lowerTwistImpulse = 0.0f;
 		joint->upperTwistImpulse = 0.0f;
+	}
+
+	// An elliptical or box cone's swingAxis is its impulses' sum (for the torque): it goes when they do, as a joint
+	// whose bodies cannot turn is not solved to write it again
+	if ( b3GetConeShape( joint ) != b3_roundCone && joint->swingImpulse == 0.0f && joint->swingImpulseY == 0.0f )
+	{
+		joint->swingAxis = b3Vec3_zero;
 	}
 }
 
@@ -412,7 +723,22 @@ void b3WarmStartSphericalJoint( b3JointSim* base, b3StepContext* context )
 	b3Vec3 rB = b3RotateVector( stateB->deltaRotation, joint->frameB.p );
 
 	b3Vec3 angularImpulse = b3Add( joint->springImpulse, joint->motorImpulse );
-	angularImpulse = b3MulSub( angularImpulse, joint->swingImpulse, joint->swingAxis );
+	b3SphericalConeShape coneShape = b3GetConeShape( joint );
+	if ( joint->enableConeLimit && coneShape != b3_roundCone )
+	{
+		if ( joint->swingImpulse != 0.0f || joint->swingImpulseY != 0.0f )
+		{
+			b3Quat quatA = b3MulQuat( stateA->deltaRotation, joint->frameA.q );
+			b3Quat quatB = b3MulQuat( stateB->deltaRotation, joint->frameB.q );
+			b3ConeRows rows = b3GetConeRows( joint, coneShape, quatA, quatB );
+			angularImpulse = b3MulSub( angularImpulse, joint->swingImpulse, rows.axisX );
+			angularImpulse = b3MulSub( angularImpulse, joint->swingImpulseY, rows.axisY );
+		}
+	}
+	else
+	{
+		angularImpulse = b3MulSub( angularImpulse, joint->swingImpulse, joint->swingAxis );
+	}
 	angularImpulse = b3MulAdd( angularImpulse, joint->lowerTwistImpulse - joint->upperTwistImpulse, joint->twistJacobian );
 
 	vA = b3MulSub( vA, mA, joint->linearImpulse );
@@ -573,7 +899,22 @@ void b3SolveSphericalJoint( b3JointSim* base, b3StepContext* context, bool useBi
 			}
 		}
 
-		if ( joint->enableConeLimit )
+		b3SphericalConeShape coneShape = b3GetConeShape( joint );
+		if ( joint->enableConeLimit && coneShape != b3_roundCone )
+		{
+			b3ConeRows rows = b3GetConeRows( joint, coneShape, quatA, quatB );
+			b3SolveConeRow( base, context, useBias, rows.separationX, rows.axisX, rows.sideX, &joint->swingImpulse,
+							invInertiaSum, &cdot, &angularImpulse );
+			if ( rows.count == 2 )
+			{
+				b3SolveConeRow( base, context, useBias, rows.separationY, rows.axisY, rows.sideY, &joint->swingImpulseY,
+								invInertiaSum, &cdot, &angularImpulse );
+			}
+
+			// For the joint's torque
+			joint->swingAxis = b3Add( b3MulSV( joint->swingImpulse, rows.axisX ), b3MulSV( joint->swingImpulseY, rows.axisY ) );
+		}
+		else if ( joint->enableConeLimit )
 		{
 			float swingAngle = b3GetSwingAngle( relQ );
 
@@ -728,7 +1069,29 @@ void b3DrawSphericalJoint( b3DebugDraw* draw, b3JointSim* base, b3WorldTransform
 	}
 
 	// Swing limit
-	if ( joint->enableConeLimit )
+	if ( joint->enableConeLimit && b3GetConeShape( joint ) != b3_roundCone )
+	{
+		const float radius = 0.1f * scale;
+		b3SphericalConeShape shape = b3GetConeShape( joint );
+
+		for ( int index = 0; index < kSliceCount; ++index )
+		{
+			float phi1 = 2.0f * ( index + 0 ) / kSliceCount * B3_PI;
+			float phi2 = 2.0f * ( index + 1 ) / kSliceCount * B3_PI;
+			float angle1 = b3GetConeRadius( joint, shape, b3Cos( phi1 ), b3Sin( phi1 ) );
+			float angle2 = b3GetConeRadius( joint, shape, b3Cos( phi2 ), b3Sin( phi2 ) );
+
+			b3Vec3 vertex1 = { radius * b3Sin( angle1 ) * b3Cos( phi1 ), radius * b3Sin( angle1 ) * b3Sin( phi1 ),
+							   radius * b3Cos( angle1 ) };
+			b3Vec3 vertex2 = { radius * b3Sin( angle2 ) * b3Cos( phi2 ), radius * b3Sin( angle2 ) * b3Sin( phi2 ),
+							   radius * b3Cos( angle2 ) };
+
+			draw->DrawSegmentFcn( frameA.p, b3TransformWorldPoint( frameA, vertex1 ), b3_colorCyan, draw->context );
+			draw->DrawSegmentFcn( b3TransformWorldPoint( frameA, vertex1 ), b3TransformWorldPoint( frameA, vertex2 ),
+								  b3_colorCyan, draw->context );
+		}
+	}
+	else if ( joint->enableConeLimit )
 	{
 		const float radius = 0.1f * scale;
 		float coneRadius = radius * b3Sin( joint->coneAngle );

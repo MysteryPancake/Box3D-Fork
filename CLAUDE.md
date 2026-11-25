@@ -1,0 +1,197 @@
+# Notes for agents: fork changes
+
+This is a fork of erincatto/box3d. Everything that differs from upstream `main` is listed here, with how it works and
+where to look. Keep this file and the README's "Changes since upstream main" list in step with any further fork change.
+The fork is kept as one commit on top of upstream `main`: to update it, merge or rebase onto the new upstream and amend that commit.
+Describe how the code works now, not its history.
+
+## Wide weld joint solver (`src/weld_joint_wide.inl`)
+
+**Problem.** Joints were solved one at a time in scalar code. A scene with tens of thousands of weld joints (Glue,
+Hard) spent most of its step in joint warm start, solve and relax.
+
+**Kernel.** `weld_joint_wide.inl` is included by `wide4.c` and `wide8.c` after `contact_solver_wide.inl`, so it reuses
+that file's wide types and `b3GatherBodies` / `b3ScatterBodies`, and the W4 / W8 choice follows `world->simdWidth` like
+the contact solver (`B3_WIDE( name )` gives `nameW4` / `nameW8`). One joint per lane. `b3WeldLanes` holds one group of
+`B3_SIMD_WIDTH` joints as plain per-lane float arrays. `b3SolveWeldLanes` / `b3WarmStartWeldLanes` are
+`b3SolveWeldJoint` / `b3WarmStartWeldJoint` with the branches turned into lane masks: the quaternion polarity flip,
+`fixedRotation`, the spring terms (only joints with a spring use them when `useBias` is false), the
+angular spring error (`b3WeldSpringErrorW`, identity target) and the singular check in the point constraint
+(`b3SolvePointConstraintW`). Lanes past the end of a group have body index 0 (a static body), so their results are
+discarded. Not built when `B3_SIMD_NONE`; `b3GetWeldJointBatchWidth` and `b3GetWeldGroupByteCount` then return 0 and the
+scalar path runs.
+
+**Two ways to feed it.** Both need the joints of a group to share no dynamic body, which holds within one graph color.
+The overflow color stays scalar.
+- Batches (`b3SolveWeldJoints`, `b3WarmStartWeldJoints`): `b3WarmStartJointsTask` / `b3SolveJointsTask` in `solver.c`
+  collect the weld joints of a block, gather their lanes from `b3JointSim` on every call and write the impulses back.
+  Used for colors that mix joint types. A leftover of one joint goes scalar.
+- Groups (`b3PrepareWeldGroup`, `b3WarmStartWeldGroups`, `b3SolveWeldGroups`, `b3StoreWeldGroups`): used for a color whose
+  joints are all welds (checked in the solver setup). Joint `i` of the color is lane `i % width` of group `i / width`.
+  Each group is prepared straight into the color's `weldConstraints` array in the prepare stage
+  (`b3PrepareJointsTask` calls `b3PrepareWeldGroup_Wide`), the substeps read only that array, and the new stage `b3_stageStoreWeldImpulses` writes the impulses back to the joint
+  sims at the end (the next step, `b3GetJointReaction` and the feedback read them there). Memory is one stack
+  allocation (`weld constraints`) holding the groups and the store stage's blocks. The color's graph blocks become
+  `b3_graphWeldBlock` blocks counted in groups. 
+  Force and torque thresholds are checked from the group solve (`b3CheckJointThresholds`, shared with the scalar path).
+
+**Step impulse.** Each weld joint adds its final impulse of every substep (after the relax) to `stepLinearImpulse` /
+`stepAngularImpulse` (`b3AccumulateJointImpulse` in `joint.c` for the scalar, batch and overflow paths, lane arrays in
+`b3WeldLanes` / the group constraint for the wide path, written back by the store stage); the prepare stage zeroes them.
+`b3Joint_GetConstraintImpulse` returns them for a weld joint.
+
+**Why groups.** The wide maths alone gave about 3x on solve, but warm start was bound by memory traffic through the large
+`b3JointSim` structs. Groups cut the per-joint data from the union-sized sim to one contiguous array.
+
+**Wide prepare.** `b3GatherWeldPrepareLane` (`joint.c`, plain C) reads one joint and its two bodies into a
+`b3WeldPrepareLane`. `b3PrepareWeldGroup` (the `.inl`) writes those into the group's lane arrays and does the maths wide:
+the frame quaternions and anchors, the angular mass (inverse of the summed inverse inertia, zero and fixed rotation when
+singular) and the softness (`b3MakeSoftW`, a joint without its own spring uses the constraint softness). The joint sims
+are only read: their prepared fields (`frameA`, `angularMass`, `indexA`, ...) are not updated, and nothing reads them for
+a weld in a pure weld color. A prepare block prepares the groups whose first joint it holds, so a group that straddles
+two blocks is prepared once, by the earlier block. Lanes past the end of a color use body index 0.
+
+A lane whose bodies cannot rotate (`fixedRotation`) has its angular impulse cleared in the prepare, as the scalar
+`b3PrepareWeldJoint` does, so none lingers for warm starting.
+
+**Not done.** Other joint types (spherical, revolute, prismatic, motor, distance, wheel, parallel, pogo, mover) are
+scalar. Mixed colors use batches, which still gather, and their prepare is scalar.
+
+**Tests.** None in this repo. The Houdini repo's `tests/core_joints.cpp`, `core_glue.cpp` and `core_sidefx.cpp` run weld
+joints; compare their results with the scalar path.
+
+## Joint pair set for pair creation (`src/broad_phase.c`, `src/body.c`, `src/joint.c`)
+
+**Problem.** `b3ShouldBodiesCollide` walked a body's joint list for every candidate shape pair. A pair rejected by a
+joint with `collideConnected` false never becomes a contact, so it is not in `pairSet` and is tested again whenever
+either shape moves. In a scene where every body has about 14 glue joints this was a large part of the pairs time.
+
+**Fix.** `b3BroadPhase::jointPairSet` holds the key (`b3ShapePairKey( bodyIdA, bodyIdB, 0 )`) of every body pair joined
+by at least one joint with `collideConnected` false. `b3ShouldBodiesCollide` returns true at once if either body has no
+joints, otherwise it is one `b3ContainsKey`. It is kept in sync in `joint.c`: `b3AddJointPair` when such a joint is
+created or has the flag cleared, `b3RemoveJointPairIfUnused` when it is destroyed or the flag is set. The removal walks
+the shorter joint list for another joint joining the same two bodies, so two joints between one pair keep the key. The set
+is saved and restored with the world snapshot next to `pairSet`. Pair creation only reads it, and it is only written
+outside the step.
+
+## Velocities in move events (`include/box3d/types.h`, `src/solver.c`, `src/solver_set.c`)
+
+`b3BodyMoveEvent` has `linearVelocity` and `angularVelocity`, the body's velocities at the end of the step, so an
+application that copies every moved body's state needs no per-body getter calls. `b3FinalizeBodiesTask` fills them from
+the body state with the transform; the continuous collision pass (`solver.c`) updates the linear velocity of a fast body
+it corrects (the angular velocity is not changed there), and `b3TrySleepIsland` (`solver_set.c`) sets both to zero for a
+body that fell asleep, as `b3Body_GetLinearVelocity` returns for a sleeping body. Nothing else changes.
+
+## Contact impulse events (`include/box3d/types.h`, `src/solver.c`, `src/contact_solver*.{c,inl}`, `src/physics_world.c`)
+
+`b3World_EnableContactImpulseEvents( worldId, true )` makes `b3World_GetContactEvents` fill `impulseEvents` /
+`impulseCount`: one `b3ContactImpulseEvent` per manifold point with `totalNormalImpulse > 0` of every contact in the
+awake set, valid until the next step. An event has both shape and body ids, both bodies' user data, the point (A's
+center plus `anchorA`, world space), the normal (A to B), the impulse and `awakeA` / `awakeB` (the body was in the awake
+set when the event was made, which is before islands fall asleep, so a body that sleeps this step is still awake
+here; a static body never is).
+
+It follows the hit event path. The two store-impulse functions (`b3StoreImpulses_Overflow` for overflow contacts, `b3StoreImpulsesW`
+for the wide ones) set a bit in a per-worker `impulseEventBitSet` for each contact that carries impulse (only while the
+world flag is on), `b3SolverStep` clears the bit sets with the hit ones, ORs the workers' sets together after the hit
+events and walks the bits to build the events. Off, the only cost is the flag test in the store loops.
+
+## Mesh contact triangle cache with a moving mesh (`src/mesh_contact.c`)
+
+**Problem.** `b3RefreshCache` keeps the triangles near the dynamic shape in `b3MeshContact::triangleCache`, queried
+inside `queryBounds`, and skipped the query while the dynamic shape's world AABB stayed inside `queryBounds`. That holds
+only for a static mesh. When a kinematic body carrying a mesh moved toward a dynamic body that stayed put, the AABB never
+left the bounds, so the cache stayed as it was made: empty if the shapes were apart when the contact began, so the mesh
+passed through the body. It worked only if the contact began with the shapes within the bounds' margin.
+
+**Fix.** `queryBounds` is in the mesh's frame. Each call transforms the dynamic shape's AABB into it
+(`b3AABB_Transform` with the inverse mesh transform), compares there, and on a refresh queries the mesh with the bounds
+it stored. A moving mesh refreshes the cache once the shape leaves the bounds relative to it. A static mesh behaves as
+before apart from the extra transform.
+
+**Tests.** None in this repo. The Houdini repo's `tests/core_mesh.cpp` ("moving kinematic mesh") drives a kinematic mesh
+floor into a resting cube from three gaps.
+
+## `b3Body_SetType` lock leak (`src/body.c`)
+
+`b3Body_SetType` sets `world->locked` before checking the body's shapes. The refusal for a body with a compound or height
+field shape (only static bodies can hold one) returned with the world still locked, so every later call through
+`b3GetUnlockedWorld` asserted in debug and did nothing in release. That return now clears `world->locked` first, like the
+same-type return above it. The other `world->locked = true` sites in `body.c` were checked for early returns.
+
+**Tests.** None in this repo. Upstream's report has a repro: refuse the type change of a static compound body, then step
+a free-falling ball.
+
+## Bulk body creation (`include/box3d/box3d.h`, `src/broad_phase.c`, `src/dynamic_tree.c`)
+
+**Problem.** Creating a shape inserts its proxy in the broad-phase tree (`b3DynamicTree` insertion with sibling search and
+rotations). Measured in a world of 100k boxes, that insertion was about 85% of `b3CreateShapeInternal` (1.1 to 1.25 us a
+shape, growing slowly with the tree); array growth, the hull database and the shape bounds were about 3% each.
+
+**Fix.** `b3World_BeginBulkCreate` sets `b3BroadPhase::bulk`. While it is set, `b3BroadPhase_CreateProxy` allocates the
+proxy (id, category bits, user data) and keeps its leaf node in `b3BroadPhase::pending[type]` instead of inserting it
+(`b3DynamicTree_CreateDeferredProxy`). `b3World_EndBulkCreate` clears the flag and calls `b3DynamicTree_InsertPending` for
+each tree: it makes room for 2n nodes and runs the rebuild (`b3RebuildWithLeaves`, which `b3DynamicTree_Rebuild` now calls
+with no extra leaves) as a full build over the existing leaves plus the pending ones. The moved flags are those the
+insertions would have set, so the first step finds the same pairs. Any `b3BroadPhase_MoveProxy` or
+`b3BroadPhase_DestroyProxy` first puts the pending leaves in, so a body made and destroyed inside the bulk is safe.
+
+**Not allowed meanwhile.** Queries, ray casts and steps read the trees: do not call them between the two calls.
+`world_snapshot.c` saves the trees member by member, so the pending state is not part of a snapshot; do not save one
+inside a bulk.
+
+**Result.** 20k boxes: the first step (build and step) 69.6 -> 52.4 ms; 100k boxes: 361 -> 228 ms. Positions after the
+step are identical, and later steps are a little faster (9.7 -> 8.5 ms at 20k) because the built tree is better than an
+inserted one.
+
+**Tests.** None in this repo. The Houdini repo's `tests/physics_bodies.cpp` (`bulk_create`) compares 1500 boxes made one
+by one and in a bulk, with a body destroyed inside it.
+
+## Elliptical cone limit on the spherical joint (`src/spherical_joint.c`, `src/joint.h`, `include/box3d/*.h`)
+
+**Problem.** The spherical joint's cone was round: one angle for every direction. A ragdoll's elbow or knee needs a wide
+swing one way and little or none the other (Bullet's `btConeTwistConstraint` has two swing spans), and a round cone of
+the smaller angle locks it.
+
+**API.** `b3SphericalJointDef::coneAngleY` (negative, the default, is round: `coneAngle`), `b3SphericalJoint_SetConeLimits(
+jointId, angleX, angleY)` and `b3SphericalJoint_GetConeLimitY`. `coneAngle` is then the largest swing of frame B's z-axis
+toward frame A's x-axis and `coneAngleY` toward its y-axis, each 0 to pi/2 like the round angle. `b3SphericalJoint_SetConeLimit`
+sets both. The recorded joint definition has no `coneAngleY`: `b3CreateSphericalJoint` records an elliptical cone as a
+`SphericalJointSetConeLimits` call after the create (opcode 0x12, `recording_ops.inl`), so recordings of round cones are
+unchanged.
+
+**Solver.** The comment block "Elliptical cones" in `spherical_joint.c` has the maths. The swing of B's z-axis is a tilt
+vector in frame A's xy-plane (the swing angle along the direction it leans). `b3GetConeShape` picks the shape from the two
+angles: equal angles are round and run upstream's code untouched; an ellipse is one row along the ellipse's normal where
+the tilt points; an ellipse whose smaller angle is under `B3_BOX_CONE_RATIO` of the larger is a box, a row per axis,
+because a narrow ellipse's normal swings across it just outside its tips. A box row holds the side its tilt is on, and
+one under `B3_CONE_LOCK_ANGLE` is held at zero both ways, so a cone of (0, a) is a hinge with a +-a limit.
+`b3GetConeRows` makes the rows again from the rotation at each warm start and solve, so a row's direction and its
+distance from the limit always agree; a row's Jacobian is the exact rate of the tilt along it (`b3GetConeRowJacobian`),
+which is the swing axis for a round cone. Only `coneAngleY` and `swingImpulseY` are added to `b3SphericalJoint` (the
+joint sims are a union this is the largest member of, so every joint pays for its fields): the solve leaves the rows'
+summed impulse in `swingAxis` for the torque (`b3GetSphericalJointTorque`, which runs inside the step and cannot read
+the bodies). A change of shape (`b3SetConeAngles`) starts the impulses again. `b3GetSphericalConeViolation` (the joint
+error sum in `joint.c`) and the debug drawing follow the shape.
+
+**Tests.** None in this repo. The Houdini repo's `tests/core_joints.cpp` ("spherical cone shapes") swings a pendulum
+against a round, an elliptical and a box cone and one changed live, and a hinge kicked across its locked side;
+`core_sidefx.cpp` checks Cone Twist's two limits.
+
+## World pages (`src/physics_world.c`, `include/box3d/constants.h`)
+
+**Problem.** Upstream keeps a static array of `B3_MAX_WORLDS` whole worlds (about 5.9 KB each), so a large cap costs its
+full size up front, and an application that keeps many worlds alive has to choose a cap at compile time.
+
+**Fix.** `b3_worldPages` is a table of pointers to pages of `B3_WORLD_PAGE_SIZE` (64) worlds. `b3CreateWorld` pops a
+free slot from `b3_freeWorlds` (`b3DestroyWorld` pushes the slot it wipes, and refuses an id whose slot is not in use
+or has another generation, so no slot is pushed twice) and, if none is free, `calloc`s the next page and pushes its
+other slots; pages are never freed or moved, so a `b3World*` stays valid while other worlds are created.
+`box3d.natvis` hard-codes the page size. Pages are outside the user allocator and `b3GetByteCount`, as the
+static array was. `b3WorldSlot` is the lookup for ids Box3D handed out; `b3TryGetWorldSlot` returns NULL for an index out
+of range or on an unallocated page and is what the `*_IsValid` functions use, so a stale or garbage id is invalid rather
+than a crash. `B3_MAX_WORLDS` defaults to 65534, the most a 16-bit world index allows.
+
+**Tests.** `TestWorldRecycle` (`test/test_world.c`) creates 160 worlds (three pages) and checks ids on an unallocated page
+are invalid.
+
