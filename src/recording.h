@@ -47,12 +47,10 @@ typedef struct b3World b3World;
 #define B3_REC_MAGIC 0x43523342u
 
 // Major recording version is bumped when writers change.
-// Major version 7 for the motion lock change.
-#define B3_REC_VERSION_MAJOR 7
+#define B3_REC_VERSION_MAJOR 8 // maxSpringTorque
 
 // Minor tracks op-stream additions that keep the 48 byte header shape.
-// Minor version 7 made the contact body sim locators persistent
-#define B3_REC_VERSION_MINOR 11
+#define B3_REC_VERSION_MINOR 11 // maxSpringTorque
 
 // File header, fixed 48 bytes. Contains the registry locator so the player
 // can load geometry before replaying any ops.
@@ -198,6 +196,7 @@ typedef b3WeldJointDef b3RecCType_WELDJOINTDEF;
 typedef b3WheelJointDef b3RecCType_WHEELJOINTDEF;
 typedef b3MoverJointDef b3RecCType_MOVERJOINTDEF;
 typedef b3PogoJointDef b3RecCType_POGOJOINTDEF;
+typedef b3TireJointDef b3RecCType_TIREJOINTDEF;
 
 // Codegen pass 1a: arg structs. Generated here so call sites (body.c, shape.c, etc.) can see them.
 #define ARG( TAG, field ) b3RecCType_##TAG field;
@@ -270,6 +269,7 @@ void b3RecW_WELDJOINTDEF( b3RecBuffer* buf, b3WeldJointDef v );
 void b3RecW_WHEELJOINTDEF( b3RecBuffer* buf, b3WheelJointDef v );
 void b3RecW_MOVERJOINTDEF( b3RecBuffer* buf, b3MoverJointDef v );
 void b3RecW_POGOJOINTDEF( b3RecBuffer* buf, b3PogoJointDef v );
+void b3RecW_TIREJOINTDEF( b3RecBuffer* buf, b3TireJointDef v );
 
 // Record framing
 void b3RecBeginRecord( b3Recording* rec, uint8_t opcode );
