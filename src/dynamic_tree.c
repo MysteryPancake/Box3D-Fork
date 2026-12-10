@@ -2262,9 +2262,9 @@ void b3DynamicTree_MarkProxyMoved( b3DynamicTree* tree, int proxyId, b3AABB aabb
 
 	b3TreeNode* node = nodes + index;
 	B3_VALIDATE( b3IsLeaf( node ) );
-	B3_VALIDATE( b3AABB_Contains( node->aabb, aabb ) == false );
 
-	// This is not raced since it is the leaf.
+	// The bounds may also be tighter than the old ones (b3SweepAwakeBounds shrinks them): the caller's refit takes
+	// either. This is not raced since it is the leaf.
 	node->aabb = aabb;
 	node->flagIndex |= B3_MOVED_NODE;
 

@@ -2019,12 +2019,67 @@ static void b3FitFatBounds( b3World* world, const b3Shape* shape, b3AABB bounds 
 	}
 }
 
+// A shape's bounds over the sweep: a marked body's, or a moving unmarked one's, which reaches a marked one or not.
+typedef struct b3SweepBox
+{
+	b3AABB bounds;
+	int shapeId;
+	bool reaches;
+} b3SweepBox;
+
+// For a tree of marked boxes, queried with an unmarked one: the first hit settles it.
 static bool b3SweepReachCallback( int proxyId, uint64_t userData, void* context )
 {
 	B3_UNUSED( proxyId );
 	B3_UNUSED( userData );
 	*(bool*)context = true;
 	return false;
+}
+
+// For a tree of unmarked boxes, queried with a marked one: every one it overlaps reaches it.
+static bool b3SweepReachedCallback( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+	( (b3SweepBox*)context )[userData].reaches = true;
+	return true;
+}
+
+// Flags the movers whose bounds overlap a marked box. The tree is built from the smaller of the two sides and queried
+// with the other, so the cost follows the smaller side: a few loose bodies near a large marked one, or the reverse.
+static void b3FindSweepReaches( const b3SweepBox* marked, int markedCount, b3SweepBox* movers, int moverCount )
+{
+	if ( markedCount == 0 || moverCount == 0 )
+	{
+		return;
+	}
+
+	bool treeOfMovers = moverCount < markedCount;
+	const b3SweepBox* leaves = treeOfMovers ? movers : marked;
+	int leafCount = treeOfMovers ? moverCount : markedCount;
+
+	b3DynamicTree tree = b3DynamicTree_Create( leafCount );
+	b3PendingLeaves pending = { 0 };
+	for ( int i = 0; i < leafCount; ++i )
+	{
+		b3DynamicTree_CreateDeferredProxy( &tree, leaves[i].bounds, B3_DEFAULT_CATEGORY_BITS, (uint64_t)i, false, &pending );
+	}
+	b3DynamicTree_InsertPending( &tree, &pending );
+
+	if ( treeOfMovers )
+	{
+		for ( int i = 0; i < markedCount; ++i )
+		{
+			b3DynamicTree_Query( &tree, marked[i].bounds, B3_DEFAULT_MASK_BITS, false, b3SweepReachedCallback, movers );
+		}
+	}
+	else
+	{
+		for ( int i = 0; i < moverCount; ++i )
+		{
+			b3DynamicTree_Query( &tree, movers[i].bounds, B3_DEFAULT_MASK_BITS, false, b3SweepReachCallback, &movers[i].reaches );
+		}
+	}
+	b3DynamicTree_Destroy( &tree );
 }
 
 // b3World_EnablePreCollideSweep: grows the proxies that may meet a marked body within timeStep to hold their shapes'
@@ -2036,15 +2091,17 @@ static void b3SweepAwakeBounds( b3World* world, float timeStep )
 	b3BroadPhase* broadPhase = &world->broadPhase;
 	const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
 
-	// Only an awake unmarked body queries the tree.
-	bool queried = false;
-	for ( int i = 0; i < awakeSet->bodySims.count && queried == false; ++i )
+	// Room for every shape: the marked boxes fill it from the front, the moving unmarked ones from the back.
+	int capacity = world->shapes.count;
+	if ( capacity == 0 )
 	{
-		queried = ( awakeSet->bodySims.data[i].flags & b3_preCollide ) == 0;
+		return;
 	}
+	b3SweepBox* boxes = (b3SweepBox*)b3Alloc( capacity * sizeof( b3SweepBox ) );
+	int markedCount = 0;
+	int moverCount = 0;
 
 	// The marked bodies' swept bounds, awake or not: a fast body may be about to hit a static one.
-	b3DynamicTree marked = b3DynamicTree_Create( world->preCollideBodies.count );
 	for ( int i = 0; i < world->preCollideBodies.count; ++i )
 	{
 		const b3Body* body = b3Array_Get( world->bodies, world->preCollideBodies.data[i] );
@@ -2067,10 +2124,7 @@ static void b3SweepAwakeBounds( b3World* world, float timeStep )
 			}
 
 			b3AABB swept = b3SweptBounds( shape->aabb, d, grow );
-			if ( queried )
-			{
-				b3DynamicTree_CreateProxy( &marked, swept, B3_DEFAULT_CATEGORY_BITS, 0 );
-			}
+			boxes[markedCount++] = (b3SweepBox){ swept, shape->id, false };
 			if ( awake )
 			{
 				b3FitFatBounds( world, shape, swept );
@@ -2078,6 +2132,8 @@ static void b3SweepAwakeBounds( b3World* world, float timeStep )
 		}
 	}
 
+	// The other awake bodies: a still one is held to its own bounds at once, a moving one once it is known whether it
+	// reaches a marked box.
 	for ( int i = 0; i < awakeSet->bodySims.count; ++i )
 	{
 		const b3Body* body = b3Array_Get( world->bodies, awakeSet->bodySims.data[i].bodyId );
@@ -2101,16 +2157,26 @@ static void b3SweepAwakeBounds( b3World* world, float timeStep )
 				continue;
 			}
 
-			b3AABB swept = b3SweptBounds( shape->aabb, d, grow );
-			bool reaches = false;
 			if ( moving )
 			{
-				b3DynamicTree_Query( &marked, swept, B3_DEFAULT_MASK_BITS, false, b3SweepReachCallback, &reaches );
+				++moverCount;
+				boxes[capacity - moverCount] = (b3SweepBox){ b3SweptBounds( shape->aabb, d, grow ), shape->id, false };
 			}
-			b3FitFatBounds( world, shape, reaches ? swept : shape->aabb );
+			else
+			{
+				b3FitFatBounds( world, shape, shape->aabb );
+			}
 		}
 	}
-	b3DynamicTree_Destroy( &marked );
+
+	b3SweepBox* movers = boxes + capacity - moverCount;
+	b3FindSweepReaches( boxes, markedCount, movers, moverCount );
+	for ( int i = 0; i < moverCount; ++i )
+	{
+		const b3Shape* shape = b3Array_Get( world->shapes, movers[i].shapeId );
+		b3FitFatBounds( world, shape, movers[i].reaches ? movers[i].bounds : shape->aabb );
+	}
+	b3Free( boxes, capacity * sizeof( b3SweepBox ) );
 
 	b3DynamicTree_Refit( broadPhase->trees + b3_kinematicBody );
 	b3DynamicTree_Refit( broadPhase->trees + b3_dynamicBody );

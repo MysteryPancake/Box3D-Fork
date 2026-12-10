@@ -2463,6 +2463,43 @@ static int PreCollideSweepTest( void )
 	return 0;
 }
 
+// With more marked shapes than moving unmarked ones the sweep looks the pairs up from the marked side: a box falling
+// onto one of several marked ones still has its points before the step.
+static int PreCollideSweepManyMarkedTest( void )
+{
+	const float dt = 1.0f / 24.0f;
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_EnablePreCollideSweep( worldId, true );
+
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.gravityScale = 0.0f;
+	for ( int i = 0; i < 4; ++i )
+	{
+		bodyDef.position = (b3Pos){ 3.0f * (float)i, 0.5f, 0.0f };
+		b3BodyId restingId = b3CreateBody( worldId, &bodyDef );
+		b3CreateHullShape( restingId, &shapeDef, &box.base );
+		b3Body_EnablePreCollide( restingId, true );
+	}
+
+	bodyDef.position = (b3Pos){ 6.0f, 1.8f, 0.0f };
+	bodyDef.linearVelocity = (b3Vec3){ 0.0f, -12.0f, 0.0f };
+	b3BodyId fallingId = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( fallingId, &shapeDef, &box.base );
+
+	b3World_Collide( worldId, dt );
+	int points = 0;
+	float least = MinContactSeparation( fallingId, &points );
+	ENSURE( points > 0 );
+	ENSURE( b3AbsFloat( least - 0.3f ) < 0.02f );
+
+	b3DestroyWorld( worldId );
+	return 0;
+}
+
 // A swept contact leaves the bounce as it is: a marked box dropped 2 on the ground (bounce 0.65) rises as high as one in
 // a world without the sweep. With this size and gravity it reaches the ground in the last substep of a step.
 static float SweepBouncePeak( bool sweep )
@@ -2550,6 +2587,7 @@ int WorldTest( void )
 	RUN_SUBTEST( TestOverlapStaticDuringStep );
 	RUN_SUBTEST( PreCollideTest );
 	RUN_SUBTEST( PreCollideSweepTest );
+	RUN_SUBTEST( PreCollideSweepManyMarkedTest );
 	RUN_SUBTEST( PreCollideSweepBounceTest );
 	RUN_SUBTEST( PreCollideSweepShrinkTest );
 

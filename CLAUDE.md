@@ -236,15 +236,17 @@ so the graph colors, and with them the solve order, can differ in the last bits.
 `B3_SPECULATIVE_DISTANCE`, so a body that reaches a marked one within the step has no contact before it and sinks in.
 `b3World_EnablePreCollideSweep` (off by default; `world->preCollideSweep`, recorded and saved in the snapshot's world
 flags) changes that for contacts with a marked body:
-* Pairs: `b3World_Collide` first grows the fat AABBs that may meet a marked body to their shapes' bounds over
-  `timeStep` (`b3SweepAwakeBounds`: moved by the velocity plus the step's gravity, widened by the turn), so such a pair
-  is made before it touches. Those are the awake marked bodies' and any other awake body's whose swept bounds reach a
-  marked shape's (kept in a temporary tree). Every other awake shape is held to its own bounds: a fat AABB more than two
-  margins looser than what it is fitted to (an earlier sweep's) shrinks back (`b3FitFatBounds`), since the step's
-  finalize only moves one its shape has left, so a body that slowed down would keep the large one and its pairs. A
-  fat AABB that changes is marked moved in place and the trees refit after, as finalize does (moving each proxy,
-  remove and insert, cost a tree descent per shape every frame a large body falls). With no body marked nothing is
-  visited; bounds grown by the last sweep then stay until their shapes leave them.
+* Pairs: `b3World_Collide` first grows the fat AABBs that may meet a marked body to their shapes' bounds over `timeStep`
+  (`b3SweepAwakeBounds`: moved by the velocity plus the step's gravity, widened by the turn), so such a pair is made
+  before it touches. Those are the awake marked bodies' and any other awake body's whose swept bounds reach a marked
+  shape's (`b3FindSweepReaches`: a temporary tree of the smaller side, the moving unmarked shapes or the marked ones,
+  queried with the other, so a few loose bodies near a marked body of thousands of shapes cost a few leaves). Every
+  other awake shape is held to its own bounds: a fat AABB more than two margins looser than what it is fitted to (an
+  earlier sweep's) shrinks back (`b3FitFatBounds`), since the step's finalize only moves one its shape has left, so a
+  body that slowed down would keep the large one and its pairs. A fat AABB that changes is marked moved in place and the
+  trees refit after, as finalize does (moving each proxy, remove and insert, cost a tree descent per shape every frame a
+  large body falls). With no body marked nothing is visited; bounds grown by the last sweep then stay until their shapes
+  leave them.
 * Points: in the narrow phase (`b3CollideTask`), a contact with a marked body whose bodies close by more than the
   speculative distance over the last `b3World_Collide`'s time step (`world->preCollideTime`, saved in the snapshot)
   and whose shape B is convex is `b3SweepContactShift`: the time of impact of B translated by the relative motion
@@ -273,10 +275,10 @@ apart contacts out of what it reports as touching.
 stepped alone (transforms, manifolds, impulses and event counts equal every step); the landing is in the sphere's
 contacts before the step that resolves it; a marked body destroyed and its slot reused. `PreCollideSweepTest`: a box
 falling at 12 m/s, 0.3 above a resting marked one, has points at separation 0.3 after `b3World_Collide`, while without
-the sweep it has none; the swept contact is apart, and after the step both sink in alike with no begin or end event,
-the begin coming once the boxes overlap; a box passing 0.2 beside it gets no points; a box falling onto a mesh floor
-has points before the step too. `PreCollideSweepShrinkTest`: the
-falling box, stopped short of the marked one, loses its pair with it again. `PreCollideSweepBounceTest`: a
-marked box dropped on the ground bounces as high as one in a world
-without the sweep (gravity 9.80665, so it reaches the ground in the last substep of a step).
+the sweep it has none; the swept contact is apart, and after the step both sink in alike with no begin or end event, the
+begin coming once the boxes overlap; a box passing 0.2 beside it gets no points; a box falling onto a mesh floor has
+points before the step too. `PreCollideSweepShrinkTest`: the falling box, stopped short of the marked one, loses its
+pair with it again. `PreCollideSweepManyMarkedTest`: more marked shapes than moving unmarked ones, so the pair is looked
+up from the marked side. `PreCollideSweepBounceTest`: a marked box dropped on the ground bounces as high as one in a
+world without the sweep (gravity 9.80665, so it reaches the ground in the last substep of a step).
 
