@@ -50,6 +50,9 @@ enum b3BodyFlags
 
 	b3_enableGyroscopicTorque = 0x00000800,
 
+	// b3World_Collide updates this body's contacts. Read from b3Body only.
+	b3_preCollide = 0x00001000,
+
 	// These flags are transient per time step. These may be different across b3Body, b3BodySim, and b3BodyState.
 	b3_bodyTransientFlags = b3_isSpeedCapped | b3_hadTimeOfImpact,
 };

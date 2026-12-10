@@ -87,6 +87,25 @@ B3_API b3ContactEvents b3World_GetContactEvents( b3WorldId worldId );
 /// events are available after each step, with the other contact events.
 B3_API void b3World_EnableContactImpulseEvents( b3WorldId worldId, bool flag );
 
+/// Run the start of the next step now: find new pairs for every moved shape, as the step does, then update the
+/// contacts of the bodies marked with b3Body_EnablePreCollide at their current transforms (manifolds, touching
+/// state, warm starting), so they can be read before the step. The step that follows finds the same contacts and
+/// leaves them as they are. Contact begin and end events made here are reported with that step's events, so read
+/// the last step's events before calling this. timeStep is the time the contacts look ahead with
+/// b3World_EnablePreCollideSweep on, and is not used otherwise.
+B3_API void b3World_Collide( b3WorldId worldId, float timeStep );
+
+/// Let the contacts of bodies marked with b3Body_EnablePreCollide reach as far as their two bodies close over the
+/// step (b3World_Collide's timeStep, or the step's), instead of the fixed speculative distance: b3World_Collide finds
+/// the pairs of bodies that may meet within it, and a marked body's contact with a convex shape that closes faster
+/// keeps the points where the two would meet, at their separation now. The contact then touches, with
+/// b3ContactData::apart set and no begin event until the shapes meet. The step keeps the solver off the points still
+/// apart, so the bodies move as they would without it (a fast body sinks in and is pushed out after). Off by default.
+B3_API void b3World_EnablePreCollideSweep( b3WorldId worldId, bool flag );
+
+/// Is b3World_EnablePreCollideSweep on?
+B3_API bool b3World_IsPreCollideSweepEnabled( b3WorldId worldId );
+
 /// Bodies created between these two calls get their broad-phase proxies in one build at the end instead of one
 /// insertion each. Meanwhile nothing may query the world; moving or destroying a proxy puts them in first.
 B3_API void b3World_BeginBulkCreate( b3WorldId worldId );
@@ -788,6 +807,12 @@ B3_API void b3Body_SetBullet( b3BodyId bodyId, bool flag );
 
 /// Is this body a bullet?
 B3_API bool b3Body_IsBullet( b3BodyId bodyId );
+
+/// Mark this body for b3World_Collide, which updates the contacts of marked bodies before the step.
+B3_API void b3Body_EnablePreCollide( b3BodyId bodyId, bool flag );
+
+/// Is this body marked for b3World_Collide?
+B3_API bool b3Body_IsPreCollideEnabled( b3BodyId bodyId );
 
 /// Allow this body to rotate fast. Useful for axially symmetric bodies, such as vehicle wheels.
 /// Normally rotation speed is clamped to improve CCD. However, this clamping is unnecessary for

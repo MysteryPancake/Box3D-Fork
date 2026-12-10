@@ -785,6 +785,16 @@ static void b3RecDispatch_Step( const b3RecArgs_Step* a, b3RecReader* rdr )
 	b3World_Step( rdr->replayWorldId, a->dt, a->subStepCount );
 }
 
+static void b3RecDispatch_WorldCollide( const b3RecArgs_WorldCollide* a, b3RecReader* rdr )
+{
+	b3World_Collide( rdr->replayWorldId, a->timeStep );
+}
+
+static void b3RecDispatch_WorldEnablePreCollideSweep( const b3RecArgs_WorldEnablePreCollideSweep* a, b3RecReader* rdr )
+{
+	b3World_EnablePreCollideSweep( rdr->replayWorldId, a->flag );
+}
+
 static void b3RecDispatch_WorldEnableSleeping( const b3RecArgs_WorldEnableSleeping* a, b3RecReader* rdr )
 {
 	b3World_EnableSleeping( rdr->replayWorldId, a->flag );
@@ -1007,6 +1017,11 @@ static void b3RecDispatch_BodySetFixedRotation( const b3RecArgs_BodySetFixedRota
 static void b3RecDispatch_BodySetBullet( const b3RecArgs_BodySetBullet* a, b3RecReader* rdr )
 {
 	b3Body_SetBullet( b3RecMakeBodyId( rdr, a->body ), a->flag );
+}
+
+static void b3RecDispatch_BodyEnablePreCollide( const b3RecArgs_BodyEnablePreCollide* a, b3RecReader* rdr )
+{
+	b3Body_EnablePreCollide( b3RecMakeBodyId( rdr, a->body ), a->flag );
 }
 
 static void b3RecDispatch_BodyAllowFastRotation( const b3RecArgs_BodyAllowFastRotation* a, b3RecReader* rdr )

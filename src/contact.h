@@ -43,6 +43,10 @@ enum b3ContactFlags
 
 	b3_contactRecycleFlag = 0x00000010,
 
+	// Touching only through the pre-collide sweep: no point is within the speculative distance yet. Such a contact
+	// has no begin event until the shapes meet (b3ContactData::apart).
+	b3_contactApartFlag = 0x00000020,
+
 	// Set when the shapes are touching
 	b3_simTouchingFlag = 0x00010000,
 
@@ -77,6 +81,9 @@ enum b3ContactFlags
 	// The narrow phase recycled this contact in the previous step. Recycling tends to persist, so
 	// this is used to skip prefetching the manifold in the narrow phase. Only used as a hint.
 	b3_simRecycleHint = 0x04000000,
+
+	// A contact that stays touching had b3_contactApartFlag set or cleared, so its begin or end event is due
+	b3_simApartChanged = 0x08000000,
 };
 
 // A contact edge is used to connect bodies and contacts together

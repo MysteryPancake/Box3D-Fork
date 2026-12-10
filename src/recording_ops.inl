@@ -24,6 +24,7 @@
 // end-of-session marker the viewer reads.
 B3_REC_OP( 0x01, DestroyWorld, RET_NONE, ARG( WORLDID, world ) )
 B3_REC_OP( 0x80, Step, RET_NONE, ARG( WORLDID, world ) ARG( F32, dt ) ARG( I32, subStepCount ) )
+B3_REC_OP( 0x73, WorldCollide, RET_NONE, ARG( WORLDID, world ) ARG( F32, timeStep ) )
 
 // World config. The world arg is informational; replay always targets its own world.
 B3_REC_OP( 0x02, WorldEnableSleeping, RET_NONE, ARG( WORLDID, world ) ARG( BOOL, flag ) )
@@ -42,6 +43,7 @@ B3_REC_OP( 0x0D, WorldEnableSpeculative, RET_NONE, ARG( WORLDID, world ) ARG( BO
 B3_REC_OP( 0x0E, WorldSetRestitutionIterations, RET_NONE, ARG( WORLDID, world ) ARG( I32, iterations ) )
 B3_REC_OP( 0x0F, WorldEnableRestitutionPropagation, RET_NONE, ARG( WORLDID, world ) ARG( BOOL, flag ) )
 B3_REC_OP( 0x70, WorldSetIsotropicInertiaTolerance, RET_NONE, ARG( WORLDID, world ) ARG( F32, tolerance ) )
+B3_REC_OP( 0x74, WorldEnablePreCollideSweep, RET_NONE, ARG( WORLDID, world ) ARG( BOOL, flag ) )
 
 // Body
 B3_REC_OP( 0x10, CreateBody, RET_BODYID, ARG( WORLDID, world ) ARG( BODYDEF, def ) )
@@ -70,6 +72,7 @@ B3_REC_OP( 0x34, BodyDisable, RET_NONE, ARG( BODYID, body ) )
 B3_REC_OP( 0x35, BodyEnable, RET_NONE, ARG( BODYID, body ) )
 B3_REC_OP( 0x36, BodySetFixedRotation, RET_NONE, ARG( BODYID, body ) ARG( BOOL, flag ) )
 B3_REC_OP( 0x37, BodySetBullet, RET_NONE, ARG( BODYID, body ) ARG( BOOL, flag ) )
+B3_REC_OP( 0x3C, BodyEnablePreCollide, RET_NONE, ARG( BODYID, body ) ARG( BOOL, flag ) )
 B3_REC_OP( 0x38, BodyEnableContactRecycling, RET_NONE, ARG( BODYID, body ) ARG( BOOL, flag ) )
 B3_REC_OP( 0x39, BodyEnableHitEvents, RET_NONE, ARG( BODYID, body ) ARG( BOOL, flag ) )
 B3_REC_OP( 0x3A, BodyAllowFastRotation, RET_NONE, ARG( BODYID, body ) ARG( BOOL, flag ) )

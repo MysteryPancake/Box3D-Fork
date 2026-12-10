@@ -68,6 +68,7 @@ b3ContactData b3Contact_GetData( b3ContactId contactId )
 
 	b3ContactData data = { 0 };
 	data.contactId = contactId;
+	data.apart = ( contact->flags & b3_contactApartFlag ) != 0;
 	data.shapeIdA = (b3ShapeId){
 		.index1 = shapeA->id + 1,
 		.world0 = contactId.world0,
@@ -426,7 +427,7 @@ void b3DestroyContact( b3World* world, b3Contact* contact, bool wakeBodies )
 	bool touching = ( flags & b3_contactTouchingFlag ) != 0;
 
 	// End touch event
-	if ( touching && ( flags & b3_contactEnableContactEvents ) != 0 )
+	if ( touching && ( flags & b3_contactEnableContactEvents ) != 0 && ( flags & b3_contactApartFlag ) == 0 )
 	{
 		uint16_t worldId = world->worldId;
 		const b3Shape* shapeA = b3Array_Get( world->shapes, contact->shapeIdA );

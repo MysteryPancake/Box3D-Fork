@@ -216,6 +216,18 @@ typedef struct b3World
 	b3Array( b3ContactEndTouchEvent ) contactEndEvents[2];
 	int endEventArrayIndex;
 
+	// Bodies marked with b3_preCollide, rebuilt from the body flags by b3World_Collide when stale.
+	b3Array( int ) preCollideBodies;
+	bool preCollideStale;
+
+	// b3World_EnablePreCollideSweep: the contacts of marked bodies reach as far as they close over preCollideTime,
+	// the last b3World_Collide's time step.
+	bool preCollideSweep;
+	float preCollideTime;
+
+	// b3World_Collide ran since the last step: its contact begin events belong to the next step.
+	bool keepBeginEvents;
+
 	b3Array( b3ContactHitEvent ) contactHitEvents;
 	b3Array( b3ContactImpulseEvent ) contactImpulseEvents;
 	b3Array( b3JointEvent ) jointEvents;

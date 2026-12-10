@@ -33,7 +33,7 @@
 
 // Snapshot image magic 'BNS3' and version
 #define B3_SNAP_MAGIC 0x33534E42u
-#define B3_SNAP_VERSION 12u // body motion lock removal
+#define B3_SNAP_VERSION 13u // pre-collide sweep in the world config
 
 #define B3_SNAP_FLAG_VALIDATION 0x1u
 #define B3_SNAP_FLAG_DOUBLE_PRECISION 0x2u
@@ -510,7 +510,9 @@ static void b3SerWorldConfig( b3RecBuffer* buf, const b3World* world )
 	flags |= world->enableContinuous ? 0x04u : 0u;
 	flags |= world->enableSpeculative ? 0x08u : 0u;
 	flags |= world->enableRestitutionPropagation ? 0x10u : 0u;
+	flags |= world->preCollideSweep ? 0x20u : 0u;
 	b3RecBufAppend( buf, &flags, 1 );
+	b3SnapW_Bytes( buf, &world->preCollideTime, sizeof( float ) );
 }
 
 static void b3DesWorldConfig( b3SnapReader* r, b3World* world )
@@ -539,6 +541,8 @@ static void b3DesWorldConfig( b3SnapReader* r, b3World* world )
 	world->enableContinuous = ( flags & 0x04u ) != 0;
 	world->enableSpeculative = ( flags & 0x08u ) != 0;
 	world->enableRestitutionPropagation = ( flags & 0x10u ) != 0;
+	world->preCollideSweep = ( flags & 0x20u ) != 0;
+	b3SnapR_Bytes( r, &world->preCollideTime, sizeof( float ) );
 }
 
 // Shapes carry pointer fields: materials, userData, userShape, and the geometry union.
@@ -1263,6 +1267,7 @@ bool b3DeserializeIntoShell( const uint8_t* data, int size, b3World* world, b3Re
 				world->bodies.data[i].bodyMoveIndex = B3_NULL_INDEX;
 			}
 			b3Array_Clear( world->bodyMoveEvents );
+			world->preCollideStale = true;
 		}
 	}
 

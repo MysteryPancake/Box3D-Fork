@@ -1804,6 +1804,7 @@ int b3Shape_GetContactData( b3ShapeId shapeId, b3ContactData* contactData, int c
 			contactData[index].shapeIdB = (b3ShapeId){ shapeB->id + 1, shapeId.world0, shapeB->generation };
 			contactData[index].manifolds = contact->manifolds;
 			contactData[index].manifoldCount = contact->manifoldCount;
+			contactData[index].apart = ( contact->flags & b3_contactApartFlag ) != 0;
 			index += 1;
 		}
 

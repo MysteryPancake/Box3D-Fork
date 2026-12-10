@@ -1579,6 +1579,10 @@ typedef struct b3ContactData
 	/// The number of contact manifolds. For mesh and height-field collision there can be multiple
 	/// manifolds.
 	int manifoldCount;
+
+	/// Only the pre-collide sweep holds this contact (b3World_EnablePreCollideSweep): the shapes may meet within the
+	/// step but no point is within the speculative distance yet.
+	bool apart;
 } b3ContactData;
 
 /**@}*/ // event

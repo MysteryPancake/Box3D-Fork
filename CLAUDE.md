@@ -202,3 +202,81 @@ at no tilt and shrink as the tilt grows. Capping `perpImpulse` at `h * maxTorque
 
 **Tests.** None in this repo. The Houdini repo's `tests/core_joints.cpp` reads the torque of a saturated joint at a small
 and a large tilt.
+
+## Updating marked bodies' contacts before the step (`src/physics_world.c`, `src/body.c`, `include/box3d/box3d.h`)
+
+**Problem.** An application that acts on contacts before the step (the Houdini plugin breaks glue on an impulse estimate
+at the contacts of glued bodies, as Bullet does) can only read the manifolds the last step made, at the transforms that
+step began with. A body that started touching since has no contact yet.
+
+**API.** `b3Body_EnablePreCollide( bodyId, flag )` marks a body (`b3_preCollide` in `b3Body::flags`, synced to the sims
+like the other flags); `b3World_Collide( worldId, timeStep )` runs pair finding for every moved
+proxy, then the narrow phase for the awake contacts of the marked bodies, and processes their touching changes, then
+stops. The step that follows finds no new pairs from the same moves, and its narrow phase sees the transforms the
+contacts were just updated at, so it recycles them (or makes the same manifold again, matching the same impulses).
+
+**How.** It is the step's own state machine with `b3StepContext::collideOnly` set (`b3RunStep` drives both):
+`b3StartStep` records `WorldCollide` instead of `Step` and clears no events, `b3AdvanceStep` skips
+`b3PrepareStepContext` (so `world->inv_h`, which joint force getters read, keeps the last step's value) and treats the
+solve as skipped, so recycled manifolds are updated in the narrow phase, and after `b3EndCollide` joins the tree rebuild
+and stops (`b3EndCollideOnly`). `b3BeginCollide` takes its contacts from `b3GatherPreCollideContacts`: each marked
+body's contact list, awake contacts only, a contact between two marked bodies once (from its first body), so the cost
+follows the marked bodies, not the scene. The marked bodies are listed in `b3World::preCollideBodies`, rebuilt from the
+body flags when `preCollideStale` is set (a mark changed, a marked body was destroyed, a snapshot was restored).
+
+Contact begin events made here are kept for the next step (`b3World::keepBeginEvents`: `b3StartStep` clears them only
+when it is not set); end events go into the current buffer, which the step fills and then swaps. So an application
+reads the last step's events before calling it, and the next step reports them with its own.
+
+**Same result.** With the sweep off and every dynamic body marked, a world that calls it before each step matches one that does not bit
+for bit. With some marked, a contact they start is linked into the constraint graph before the step's other new contacts,
+so the graph colors, and with them the solve order, can differ in the last bits.
+
+**Sweep.** Box3D finds a pair only once the fat AABBs overlap (`aabbMargin`) and keeps manifold points only out to
+`B3_SPECULATIVE_DISTANCE`, so a body that reaches a marked one within the step has no contact before it and sinks in.
+`b3World_EnablePreCollideSweep` (off by default; `world->preCollideSweep`, recorded and saved in the snapshot's world
+flags) changes that for contacts with a marked body:
+* Pairs: `b3World_Collide` first grows the fat AABBs that may meet a marked body to their shapes' bounds over
+  `timeStep` (`b3SweepAwakeBounds`: moved by the velocity plus the step's gravity, widened by the turn), so such a pair
+  is made before it touches. Those are the awake marked bodies' and any other awake body's whose swept bounds reach a
+  marked shape's (kept in a temporary tree). Every other awake shape is held to its own bounds: a fat AABB more than two
+  margins looser than what it is fitted to (an earlier sweep's) shrinks back (`b3FitFatBounds`), since the step's
+  finalize only moves one its shape has left, so a body that slowed down would keep the large one and its pairs. A
+  fat AABB that changes is marked moved in place and the trees refit after, as finalize does (moving each proxy,
+  remove and insert, cost a tree descent per shape every frame a large body falls). With no body marked nothing is
+  visited; bounds grown by the last sweep then stay until their shapes leave them.
+* Points: in the narrow phase (`b3CollideTask`), a contact with a marked body whose bodies close by more than the
+  speculative distance over the last `b3World_Collide`'s time step (`world->preCollideTime`, saved in the snapshot)
+  and whose shape B is convex is `b3SweepContactShift`: the time of impact of B translated by the relative motion
+  (`b3SweepVelocity`: velocity plus what gravity and the applied force add over the time; `b3ShapeTimeOfImpact`, A
+  held still, so meshes and height fields work as A, and a compound as the contact's own child alone: a hit on another
+  child is that child's contact's), the manifold made with B moved there. B's bounds move
+  with it, in a copy of the shape: a mesh or height field gathers its triangles around them. The anchors are kept
+  (relative to the centers of mass, they hold where the two meet). Rotation is left out of the sweep.
+* Separations: `b3World_Collide` moves each point's separation back by the shift along the normal, to where the
+  bodies are now: what the application reads. A step leaves a point within the speculative distance as it is and
+  moves the others back by the whole relative motion plus a step of gravity (`gravityReach`: gravity both bodies
+  share is not in the relative motion, and a support can take it from one), so the speculative bias keeps the solver
+  off them in every substep. The bodies then move as they would without the sweep (a fast body sinks in and is pushed
+  out after the step), the bounce is unchanged, and the contact stays touching. Stopping the body at the surface
+  instead spread the push over the points unevenly (Gauss-Seidel with all of them speculative), turning part of a
+  flat landing into spin and losing a third of the bounce.
+* A swept contact is made again at every update, and the one after it is not recycled
+  (`b3_relativeTransformValid` is cleared): its anchors are from where the bodies meet, not from the cached poses.
+The contact touches (island links, `b3Body_GetContactData`) as soon as it has these points, up to a step before the
+bodies meet. While no point is within the speculative distance it is flagged `b3_contactApartFlag`
+(`b3ContactData::apart`), and its begin event waits: `b3_simApartChanged` reports it when the shapes meet (or ends it
+if only the sweep holds them again), and a contact that goes without meeting has neither event. An application leaves
+apart contacts out of what it reports as touching.
+
+**Tests.** `PreCollideTest` (`test/test_world.c`): a stack and a dropped sphere, all marked, against the same scene
+stepped alone (transforms, manifolds, impulses and event counts equal every step); the landing is in the sphere's
+contacts before the step that resolves it; a marked body destroyed and its slot reused. `PreCollideSweepTest`: a box
+falling at 12 m/s, 0.3 above a resting marked one, has points at separation 0.3 after `b3World_Collide`, while without
+the sweep it has none; the swept contact is apart, and after the step both sink in alike with no begin or end event,
+the begin coming once the boxes overlap; a box passing 0.2 beside it gets no points; a box falling onto a mesh floor
+has points before the step too. `PreCollideSweepShrinkTest`: the
+falling box, stopped short of the marked one, loses its pair with it again. `PreCollideSweepBounceTest`: a
+marked box dropped on the ground bounces as high as one in a world
+without the sweep (gravity 9.80665, so it reaches the ground in the last substep of a step).
+

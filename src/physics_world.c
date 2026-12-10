@@ -7,6 +7,7 @@
 #include "bitset.h"
 #include "body.h"
 #include "broad_phase.h"
+#include "compound.h"
 #include "constraint_graph.h"
 #include "contact.h"
 #include "core.h"
@@ -388,6 +389,8 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 	b3Array_Reserve( world->contactHitEvents, 4 );
 	b3Array_Reserve( world->contactImpulseEvents, 4 );
 	world->enableContactImpulseEvents = false;
+	world->preCollideSweep = false;
+	world->preCollideTime = 0.0f;
 	b3Array_Reserve( world->jointEvents, 4 );
 	world->endEventArrayIndex = 0;
 
@@ -528,6 +531,7 @@ void b3DestroyWorld( b3WorldId worldId )
 	b3DestroyWorkerContexts( world );
 
 	b3Array_Destroy( world->bodyMoveEvents );
+	b3Array_Destroy( world->preCollideBodies );
 	b3Array_Destroy( world->sensorBeginEvents );
 	b3Array_Destroy( world->sensorEndEvents[0] );
 	b3Array_Destroy( world->sensorEndEvents[1] );
@@ -708,6 +712,100 @@ static inline b3BodySim* b3ResolveContactBodySim( b3World* world, b3BodySim* awa
 	return b3Array_Get( set->bodySims, body->localIndex );
 }
 
+// The velocity a body would move at by the end of a step of timeStep: its own plus what the step's gravity and the
+// force applied to it so far add if it is dynamic. Zero for a static or sleeping body (encodedIndex < 0), which has no
+// state in the awake set.
+static b3Vec3 b3SweepVelocity( const b3World* world, const b3BodyState* awakeStates, const b3BodySim* sim,
+							   int encodedIndex, float timeStep )
+{
+	if ( encodedIndex < 0 )
+	{
+		return b3Vec3_zero;
+	}
+
+	b3Vec3 v = awakeStates[encodedIndex].linearVelocity;
+	if ( sim->invMass > 0.0f )
+	{
+		v = b3MulAdd( v, timeStep * sim->gravityScale, world->gravity );
+		v = b3MulAdd( v, timeStep * sim->invMass, sim->force );
+	}
+	return v;
+}
+
+// b3World_EnablePreCollideSweep: for a contact of a marked body whose two bodies close by more than the speculative
+// distance over timeStep, the shift of B, relative to A, to where the two would first touch within it, and their
+// whole relative motion over timeStep. False if the contact is left to the usual update: neither body is marked, B is
+// not convex, the motion is short, or the two would not meet within timeStep.
+static bool b3SweepContactShift( const b3World* world, const b3BodyState* awakeStates, b3Shape* shapeA,
+								 const b3BodySim* bodySimA, int encodedA, b3Shape* shapeB, const b3BodySim* bodySimB,
+								 int encodedB, int childIndex, float timeStep, b3Vec3* shift, b3Vec3* motionOut )
+{
+	if ( ( ( bodySimA->flags | bodySimB->flags ) & b3_preCollide ) == 0 )
+	{
+		return false;
+	}
+
+	b3ShapeType typeB = shapeB->type;
+	if ( typeB != b3_sphereShape && typeB != b3_capsuleShape && typeB != b3_hullShape )
+	{
+		return false;
+	}
+
+	b3Vec3 vA = b3SweepVelocity( world, awakeStates, bodySimA, encodedA, timeStep );
+	b3Vec3 vB = b3SweepVelocity( world, awakeStates, bodySimB, encodedB, timeStep );
+	b3Vec3 motion = b3MulSV( timeStep, b3Sub( vB, vA ) );
+	if ( b3LengthSquared( motion ) <= B3_SPECULATIVE_DISTANCE * B3_SPECULATIVE_DISTANCE )
+	{
+		return false;
+	}
+
+	// A held still and B translated by the relative motion, relative to A's origin.
+	b3WorldTransform xfA = bodySimA->transform;
+	b3WorldTransform xfB = bodySimB->transform;
+	b3Vec3 centerA = b3RotateVector( xfA.q, bodySimA->localCenter );
+	b3Vec3 centerB = b3Add( b3SubPos( xfB.p, xfA.p ), b3RotateVector( xfB.q, bodySimB->localCenter ) );
+	b3Sweep sweepA = { bodySimA->localCenter, centerA, centerA, xfA.q, xfA.q };
+	b3Sweep sweepB = { bodySimB->localCenter, centerB, b3Add( centerB, motion ), xfB.q, xfB.q };
+
+	// A compound's contact is with one child: sweep against that one only, or a hit on another child would move B
+	// away from this one.
+	b3Shape childShapeA;
+	if ( shapeA->type == b3_compoundShape )
+	{
+		b3ChildShape child = b3GetCompoundChild( shapeA->compound, childIndex );
+		childShapeA = *shapeA;
+		childShapeA.type = child.type;
+		if ( child.type == b3_capsuleShape )
+		{
+			childShapeA.capsule = child.capsule;
+		}
+		else if ( child.type == b3_hullShape )
+		{
+			childShapeA.hull = child.hull;
+		}
+		else if ( child.type == b3_meshShape )
+		{
+			childShapeA.mesh = child.mesh;
+		}
+		else
+		{
+			childShapeA.sphere = child.sphere;
+		}
+		shapeA = &childShapeA;
+		sweepA = b3MakeCompoundChildSweep( (b3Transform){ b3Vec3_zero, xfA.q }, child.transform );
+	}
+
+	b3TOIOutput output = b3ShapeTimeOfImpact( shapeA, shapeB, &sweepA, &sweepB, 1.0f );
+	if ( output.state != b3_toiStateHit || output.fraction <= 0.0f || output.fraction >= 1.0f )
+	{
+		return false;
+	}
+
+	*shift = b3MulSV( output.fraction, motion );
+	*motionOut = motion;
+	return true;
+}
+
 static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
 	b3TracyCZoneNC( collide_task, "Collide Task", b3_colorDodgerBlue, true );
@@ -722,6 +820,10 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 	const b3AABB* fatAABBs = world->fatAABBs.data;
 	b3BodySim* awakeSims = b3GetSolverSet( world, b3_awakeSet )->bodySims.data;
 	b3BodySim* staticSims = b3GetSolverSet( world, b3_staticSet )->bodySims.data;
+	const b3BodyState* awakeStates = b3GetSolverSet( world, b3_awakeSet )->bodyStates.data;
+	// The last b3World_Collide's time, in its step too: a step shorter than it (sub-stepping by the caller) still
+	// keeps the contact it found.
+	float sweepTime = world->preCollideSweep ? world->preCollideTime : 0.0f;
 
 	B3_ASSERT( startIndex < endIndex );
 
@@ -789,10 +891,17 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 
 		float recycleTolerance = wasTouching ? recycleDistance : recycleDistanceNonTouching;
 
+		// A swept contact is made again every update: its points depend on the bodies' velocities too.
+		b3Vec3 sweepShift = b3Vec3_zero;
+		b3Vec3 sweepMotion = b3Vec3_zero;
+		bool swept = sweepTime > 0.0f && b3SweepContactShift( world, awakeStates, shapeA, bodySimA, encodedA, shapeB,
+															 bodySimB, encodedB, contact->childIndex, sweepTime, &sweepShift,
+															 &sweepMotion );
+
 		// Contact recycling optimization. Please cite this library if you use this optimization.
 		// This is inspired by persistent contact manifolds used in some physics engines, such as PhysX.
 		// However, this allows larger relative motion and has fewer tuning parameters (just one).
-		if ( isFast == false && recycleDistance > 0.0f && ( contact->flags & b3_relativeTransformValid ) &&
+		if ( swept == false && isFast == false && recycleDistance > 0.0f && ( contact->flags & b3_relativeTransformValid ) &&
 			 ( contact->flags & b3_contactRecycleFlag ) )
 		{
 			// The scalar part of b3InvMulQuat is just the quaternion dot product.
@@ -869,11 +978,71 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 		contact->cachedRotationA = transformA.q;
 		contact->cachedRotationB = transformB.q;
 		contact->cachedRelativePose = b3InvMulWorldTransforms( transformA, transformB );
-		contact->flags |= b3_relativeTransformValid;
+
+		// A swept manifold's anchors are from where the bodies meet, not from these poses, so the next update makes
+		// it again rather than recycling it.
+		if ( swept == false )
+		{
+			contact->flags |= b3_relativeTransformValid;
+		}
+		else
+		{
+			contact->flags &= ~b3_relativeTransformValid;
+		}
 
 		// This updates solid contacts
-		bool touching = b3UpdateContact( world, workerIndex, contact, shapeA, bodySimA->localCenter, &bodySimA->transform,
-										 shapeB, bodySimB->localCenter, &bodySimB->transform, isFast, &taskContext->arena );
+		bool touching;
+		bool apart = false;
+		if ( swept )
+		{
+			// The manifold where the two first touch, its separations moved back to the bodies' poses now: what
+			// b3World_Collide leaves for the application to read. A step leaves a point that close as it is, as the
+			// usual update keeps a point within the speculative distance. It moves any other further back than the
+			// bodies can close in the step: the whole motion at the step's end velocity, plus what gravity alone adds
+			// (the motion leaves out gravity both bodies share, which a support can take from one of them). So the
+			// speculative bias keeps the solver off it in every substep, the bodies move as they would without the
+			// sweep (a fast body sinks in and is pushed out after the step, as in Bullet), and the contact stays
+			// touching. The anchors are kept: they are relative to the centers of mass, so they hold where the two
+			// will meet.
+			float gravityReach = 0.0f;
+			if ( stepContext->collideOnly == false )
+			{
+				float scale = b3MaxFloat( bodySimA->invMass > 0.0f ? bodySimA->gravityScale : 0.0f,
+										  bodySimB->invMass > 0.0f ? bodySimB->gravityScale : 0.0f );
+				gravityReach = b3MaxFloat( scale, 0.0f ) * b3Length( world->gravity ) * sweepTime * sweepTime;
+			}
+			b3WorldTransform sweptB = bodySimB->transform;
+			sweptB.p = b3OffsetPos( sweptB.p, sweepShift );
+
+			// A mesh or height field gathers its triangles around B's bounds, so those move too. In a copy, as other
+			// tasks read the shape.
+			b3Shape movedShapeB = *shapeB;
+			movedShapeB.aabb.lowerBound = b3Add( movedShapeB.aabb.lowerBound, sweepShift );
+			movedShapeB.aabb.upperBound = b3Add( movedShapeB.aabb.upperBound, sweepShift );
+			touching = b3UpdateContact( world, workerIndex, contact, shapeA, bodySimA->localCenter, &bodySimA->transform,
+										&movedShapeB, bodySimB->localCenter, &sweptB, isFast, &taskContext->arena );
+
+			apart = true;
+			for ( int manifoldIndex = 0; manifoldIndex < contact->manifoldCount; ++manifoldIndex )
+			{
+				b3Manifold* manifold = contact->manifolds + manifoldIndex;
+				float closing = b3Dot( sweepShift, manifold->normal );
+				float reach = gravityReach - b3Dot( sweepMotion, manifold->normal );
+				for ( int pointIndex = 0; pointIndex < manifold->pointCount; ++pointIndex )
+				{
+					b3ManifoldPoint* mp = manifold->points + pointIndex;
+					float now = mp->separation - closing;
+					bool kept = stepContext->collideOnly || now < speculativeDistance;
+					mp->separation = kept ? now : now + reach;
+					apart = apart && now >= speculativeDistance;
+				}
+			}
+		}
+		else
+		{
+			touching = b3UpdateContact( world, workerIndex, contact, shapeA, bodySimA->localCenter, &bodySimA->transform,
+										shapeB, bodySimB->localCenter, &bodySimB->transform, isFast, &taskContext->arena );
+		}
 
 		int bucketIndex = b3MinInt( contact->manifoldCount, B3_MAX_MANIFOLDS );
 		if ( bucketIndex > 0 )
@@ -901,6 +1070,18 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 		{
 			contact->flags |= b3_simStoppedTouching;
 			b3SetBit( &taskContext->contactStateBitSet, contactIndex );
+		}
+
+		// A contact that stops touching keeps the flag, which says whether its begin was reported.
+		if ( touching )
+		{
+			bool wasApart = ( contact->flags & b3_contactApartFlag ) != 0;
+			contact->flags = apart ? contact->flags | b3_contactApartFlag : contact->flags & ~b3_contactApartFlag;
+			if ( wasTouching && apart != wasApart )
+			{
+				contact->flags |= b3_simApartChanged;
+				b3SetBit( &taskContext->contactStateBitSet, contactIndex );
+			}
 		}
 
 		if ( touching )
@@ -948,6 +1129,65 @@ static void b3RemoveNonTouchingContact( b3World* world, int setIndex, int localI
 	}
 }
 
+// Rebuilds world->preCollideBodies from the body flags if a mark changed.
+static void b3RefreshPreCollideBodies( b3World* world )
+{
+	if ( world->preCollideStale == false )
+	{
+		return;
+	}
+
+	b3Array_Clear( world->preCollideBodies );
+	for ( int i = 0; i < world->bodies.count; ++i )
+	{
+		const b3Body* body = world->bodies.data + i;
+		if ( body->id != B3_NULL_INDEX && ( body->flags & b3_preCollide ) )
+		{
+			b3Array_Push( world->preCollideBodies, i );
+		}
+	}
+	world->preCollideStale = false;
+}
+
+// The awake contacts of the bodies marked for b3World_Collide, each once. Returns the count.
+static int b3GatherPreCollideContacts( b3World* world, int* contactIndices )
+{
+	b3RefreshPreCollideBodies( world );
+
+	const b3Body* bodies = world->bodies.data;
+	const b3Contact* contacts = world->contacts.data;
+	int count = 0;
+	for ( int i = 0; i < world->preCollideBodies.count; ++i )
+	{
+		const b3Body* body = bodies + world->preCollideBodies.data[i];
+		int contactKey = body->headContactKey;
+		while ( contactKey != B3_NULL_INDEX )
+		{
+			int contactId = contactKey >> 1;
+			int edgeIndex = contactKey & 1;
+			const b3Contact* contact = contacts + contactId;
+			contactKey = contact->edges[edgeIndex].nextKey;
+
+			if ( contact->setIndex != b3_awakeSet )
+			{
+				continue;
+			}
+
+			// A contact between two marked bodies is taken from its first body.
+			int otherId = contact->edges[edgeIndex ^ 1].bodyId;
+			if ( edgeIndex == 1 && ( bodies[otherId].flags & b3_preCollide ) )
+			{
+				continue;
+			}
+
+			contactIndices[count] = contactId;
+			count += 1;
+		}
+	}
+
+	return count;
+}
+
 // Narrow-phase collision
 static void b3BeginCollide( b3StepContext* context )
 {
@@ -979,8 +1219,23 @@ static void b3BeginCollide( b3StepContext* context )
 
 	int* contactIndices = (int*)b3StackAlloc( &world->stack, contactCount * sizeof( int ), "contact indices" );
 
-	int contactIndex = 0;
-	for ( int i = 0; i < B3_GRAPH_COLOR_COUNT; ++i )
+	if ( context->collideOnly )
+	{
+		contactCount = b3GatherPreCollideContacts( world, contactIndices );
+		context->collideContactCount = contactCount;
+		if ( contactCount == 0 )
+		{
+			b3StackFree( &world->stack, contactIndices );
+			b3TracyCZoneEnd( collide );
+			return;
+		}
+
+		touchingCount = contactCount;
+		nonTouchingCount = 0;
+	}
+
+	int contactIndex = context->collideOnly ? contactCount : 0;
+	for ( int i = 0; i < B3_GRAPH_COLOR_COUNT && context->collideOnly == false; ++i )
 	{
 		b3GraphColor* color = graphColors + i;
 		int count = color->convexContacts.count;
@@ -1000,7 +1255,7 @@ static void b3BeginCollide( b3StepContext* context )
 
 	B3_ASSERT( contactIndex == touchingCount );
 
-	if ( nonTouchingCount > 0 )
+	if ( nonTouchingCount > 0 && context->collideOnly == false )
 	{
 		int* nonTouchingIndices = awakeSet->contactIndices.data;
 		memcpy( contactIndices + touchingCount, nonTouchingIndices, nonTouchingCount * sizeof( int ) );
@@ -1109,7 +1364,7 @@ static void b3EndCollide( b3StepContext* context )
 			{
 				B3_ASSERT( contact->islandId == B3_NULL_INDEX );
 
-				if ( flags & b3_contactEnableContactEvents )
+				if ( ( flags & b3_contactEnableContactEvents ) != 0 && ( flags & b3_contactApartFlag ) == 0 )
 				{
 					b3ContactBeginTouchEvent event = { shapeIdA, shapeIdB, contactFullId };
 					b3Array_Push( world->contactBeginEvents, event );
@@ -1140,7 +1395,9 @@ static void b3EndCollide( b3StepContext* context )
 				contact->flags &= ~b3_simStoppedTouching;
 				contact->flags &= ~b3_contactTouchingFlag;
 
-				if ( contact->flags & b3_contactEnableContactEvents )
+				bool wasReported = ( contact->flags & b3_contactApartFlag ) == 0;
+				contact->flags &= ~b3_contactApartFlag;
+				if ( ( contact->flags & b3_contactEnableContactEvents ) != 0 && wasReported )
 				{
 					b3ContactEndTouchEvent event = { shapeIdA, shapeIdB, contactFullId };
 					b3Array_Push( world->contactEndEvents[endEventArrayIndex], event );
@@ -1161,6 +1418,25 @@ static void b3EndCollide( b3StepContext* context )
 				bool isMeshContact = contact->flags & b3_simMeshContact;
 				b3RemoveContactFromGraph( world, bodyIdA, bodyIdB, colorIndex, localIndex, isMeshContact );
 				contact = NULL;
+			}
+			else if ( flags & b3_simApartChanged )
+			{
+				contact->flags &= ~b3_simApartChanged;
+
+				// Still touching: the shapes met, or only the sweep holds them again
+				if ( ( flags & b3_contactEnableContactEvents ) != 0 )
+				{
+					if ( flags & b3_contactApartFlag )
+					{
+						b3ContactEndTouchEvent event = { shapeIdA, shapeIdB, contactFullId };
+						b3Array_Push( world->contactEndEvents[endEventArrayIndex], event );
+					}
+					else
+					{
+						b3ContactBeginTouchEvent event = { shapeIdA, shapeIdB, contactFullId };
+						b3Array_Push( world->contactBeginEvents, event );
+					}
+				}
 			}
 
 			// Clear the smallest set bit
@@ -1298,6 +1574,20 @@ static void b3EndStep( b3World* world )
 	b3TracyCFrame;
 }
 
+// The end of b3World_Collide. The step that follows reports the contact begin events made here.
+static void b3EndCollideOnly( b3World* world )
+{
+	b3StepContext* context = world->stepContext;
+	B3_ASSERT( context->treeStaged == false );
+	B3_ASSERT( world->stack.allocation == 0 );
+
+	b3GrowStack( &world->stack );
+
+	world->keepBeginEvents = true;
+	context->phase = b3_stepIdle;
+	world->locked = false;
+}
+
 static b3TaskBatch b3AdvanceStep( b3World* world )
 {
 	b3StepContext* context = world->stepContext;
@@ -1329,12 +1619,19 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
 				}
 				world->profile.pairs = b3GetMilliseconds( context->pairTicks );
 
-				b3PrepareStepContext( world, context );
-
 				context->phase = b3_stepCollide;
 				context->collideTicks = b3GetTicks();
-				context->solveSkipped =
-					( context->dt > 0.0f ) == false || b3GetSolverSet( world, b3_awakeSet )->bodySims.count == 0;
+				if ( context->collideOnly )
+				{
+					// No solve follows, so recycled manifolds are updated in the narrow phase.
+					context->solveSkipped = true;
+				}
+				else
+				{
+					b3PrepareStepContext( world, context );
+					context->solveSkipped =
+						( context->dt > 0.0f ) == false || b3GetSolverSet( world, b3_awakeSet )->bodySims.count == 0;
+				}
 
 				b3BeginCollide( context );
 
@@ -1347,6 +1644,13 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
 			case b3_stepCollide:
 				b3EndCollide( context );
 				world->profile.collide = b3GetMilliseconds( context->collideTicks );
+
+				if ( context->collideOnly )
+				{
+					b3JoinTreeTask( context );
+					b3EndCollideOnly( world );
+					return (b3TaskBatch){ 0 };
+				}
 
 				// Integrate velocities, solve velocity constraints, and integrate positions.
 				if ( context->dt > 0.0f )
@@ -1414,10 +1718,17 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
 }
 
 static b3TaskBatch b3StartStep( b3World* world, b3WorldId worldId, float timeStep, int subStepCount,
-								bool signalSemaphores )
+								bool signalSemaphores, bool collideOnly )
 {
 	// Record step inputs before simulation runs
-	B3_REC( world, Step, worldId, timeStep, subStepCount );
+	if ( collideOnly )
+	{
+		B3_REC( world, WorldCollide, worldId, timeStep );
+	}
+	else
+	{
+		B3_REC( world, Step, worldId, timeStep, subStepCount );
+	}
 
 	// Clear debug buffers
 	for ( int i = 0; i < world->workerCount; ++i )
@@ -1428,14 +1739,23 @@ static b3TaskBatch b3StartStep( b3World* world, b3WorldId worldId, float timeSte
 
 	// Prepare to capture events
 	// Ensure user does not access stale data if there is an early return
-	b3Array_Clear( world->bodyMoveEvents );
-	b3Array_Clear( world->sensorBeginEvents );
-	b3Array_Clear( world->contactBeginEvents );
-	b3Array_Clear( world->contactHitEvents );
-	b3Array_Clear( world->contactImpulseEvents );
-	b3Array_Clear( world->jointEvents );
+	// The begin events of a b3World_Collide since the last step belong to this step.
+	if ( world->keepBeginEvents == false )
+	{
+		b3Array_Clear( world->contactBeginEvents );
+	}
 
-	world->profile = (b3Profile){ 0 };
+	if ( collideOnly == false )
+	{
+		world->keepBeginEvents = false;
+		b3Array_Clear( world->bodyMoveEvents );
+		b3Array_Clear( world->sensorBeginEvents );
+		b3Array_Clear( world->contactHitEvents );
+		b3Array_Clear( world->contactImpulseEvents );
+		b3Array_Clear( world->jointEvents );
+
+		world->profile = (b3Profile){ 0 };
+	}
 
 	world->locked = true;
 
@@ -1451,6 +1771,7 @@ static b3TaskBatch b3StartStep( b3World* world, b3WorldId worldId, float timeSte
 	context->world = world;
 	context->dt = timeStep;
 	context->subStepCount = subStepCount;
+	context->collideOnly = collideOnly;
 	context->phase = b3_stepBegin;
 	context->stepTicks = b3GetTicks();
 
@@ -1564,18 +1885,9 @@ static void b3RunTaskBatch( b3StepDriver* driver, b3TaskBatch batch )
 	}
 }
 
-void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
+// Runs a step, or the start of one for b3World_Collide, to the end on the world's task system.
+static void b3RunStep( b3World* world, b3WorldId worldId, float timeStep, int subStepCount, bool collideOnly )
 {
-	B3_CHECK_INPUT( b3IsValidFloat( timeStep ) );
-
-	b3World* world = b3GetUnlockedWorldFromId( worldId );
-	if ( world == NULL )
-	{
-		return;
-	}
-
-	b3TracyCZoneNC( world_step, "Step", b3_colorBox2DGreen, true );
-
 	if ( world->useScheduler )
 	{
 		if ( world->scheduler == NULL )
@@ -1594,7 +1906,7 @@ void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
 		.useFinish = world->finishTaskFcn != NULL,
 	};
 
-	b3TaskBatch batch = b3StartStep( world, worldId, timeStep, subStepCount, driver.useFinish == false );
+	b3TaskBatch batch = b3StartStep( world, worldId, timeStep, subStepCount, driver.useFinish == false, collideOnly );
 	while ( batch.count > 0 )
 	{
 		switch ( world->stepContext->phase )
@@ -1658,8 +1970,191 @@ void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
 
 	B3_ASSERT( driver.treeTask == NULL );
 	world->stepContext->enqueueCount = driver.enqueueCount;
+}
 
+void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
+{
+	B3_CHECK_INPUT( b3IsValidFloat( timeStep ) );
+
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	b3TracyCZoneNC( world_step, "Step", b3_colorBox2DGreen, true );
+	b3RunStep( world, worldId, timeStep, subStepCount, false );
 	b3TracyCZoneEnd( world_step );
+}
+
+// How far the body at awakeIndex moves over timeStep, by its velocity and gravity, and how much its turn widens its
+// shapes' bounds.
+static void b3SweepReach( b3World* world, int awakeIndex, float timeStep, b3Vec3* d, float* grow )
+{
+	const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
+	const b3BodySim* sim = awakeSet->bodySims.data + awakeIndex;
+	const b3BodyState* states = awakeSet->bodyStates.data;
+	*d = b3MulSV( timeStep, b3SweepVelocity( world, states, sim, awakeIndex, timeStep ) );
+	*grow = timeStep * b3Length( states[awakeIndex].angularVelocity ) * b3Length( sim->maxExtent );
+}
+
+static b3AABB b3SweptBounds( b3AABB aabb, b3Vec3 d, float grow )
+{
+	b3AABB box = b3AABB_Inflate( aabb, grow );
+	b3AABB moved = { b3Add( box.lowerBound, d ), b3Add( box.upperBound, d ) };
+	return b3AABB_Union( box, moved );
+}
+
+// Fits a proxy to bounds: grown when it does not hold them, and shrunk back when an earlier sweep left it looser than
+// the step's finalize makes one (two margins). Changed in place and refit by the caller, as finalize does: moving each
+// proxy (remove and insert) costs a tree descent per shape, every frame a large glued body falls.
+static void b3FitFatBounds( b3World* world, const b3Shape* shape, b3AABB bounds )
+{
+	b3AABB* fatAABB = world->fatAABBs.data + shape->id;
+	if ( b3AABB_Contains( *fatAABB, bounds ) == false ||
+		 b3AABB_Contains( b3AABB_Inflate( bounds, 2.0f * shape->aabbMargin ), *fatAABB ) == false )
+	{
+		*fatAABB = b3AABB_Inflate( bounds, shape->aabbMargin );
+		b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *fatAABB );
+	}
+}
+
+static bool b3SweepReachCallback( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+	B3_UNUSED( userData );
+	*(bool*)context = true;
+	return false;
+}
+
+// b3World_EnablePreCollideSweep: grows the proxies that may meet a marked body within timeStep to hold their shapes'
+// bounds over it, so such a pair is found before it touches: those of the awake marked bodies, and of any other awake
+// body whose swept bounds reach a marked body's. The rest of the awake world is held to its shapes' own bounds, so
+// none of it keeps the extra pairs of an earlier sweep.
+static void b3SweepAwakeBounds( b3World* world, float timeStep )
+{
+	b3BroadPhase* broadPhase = &world->broadPhase;
+	const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
+
+	// Only an awake unmarked body queries the tree.
+	bool queried = false;
+	for ( int i = 0; i < awakeSet->bodySims.count && queried == false; ++i )
+	{
+		queried = ( awakeSet->bodySims.data[i].flags & b3_preCollide ) == 0;
+	}
+
+	// The marked bodies' swept bounds, awake or not: a fast body may be about to hit a static one.
+	b3DynamicTree marked = b3DynamicTree_Create( world->preCollideBodies.count );
+	for ( int i = 0; i < world->preCollideBodies.count; ++i )
+	{
+		const b3Body* body = b3Array_Get( world->bodies, world->preCollideBodies.data[i] );
+		bool awake = body->setIndex == b3_awakeSet;
+		b3Vec3 d = b3Vec3_zero;
+		float grow = 0.0f;
+		if ( awake )
+		{
+			b3SweepReach( world, body->localIndex, timeStep, &d, &grow );
+		}
+
+		int shapeId = body->headShapeId;
+		while ( shapeId != B3_NULL_INDEX )
+		{
+			const b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+			shapeId = shape->nextShapeId;
+			if ( shape->proxyKey == B3_NULL_INDEX )
+			{
+				continue;
+			}
+
+			b3AABB swept = b3SweptBounds( shape->aabb, d, grow );
+			if ( queried )
+			{
+				b3DynamicTree_CreateProxy( &marked, swept, B3_DEFAULT_CATEGORY_BITS, 0 );
+			}
+			if ( awake )
+			{
+				b3FitFatBounds( world, shape, swept );
+			}
+		}
+	}
+
+	for ( int i = 0; i < awakeSet->bodySims.count; ++i )
+	{
+		const b3Body* body = b3Array_Get( world->bodies, awakeSet->bodySims.data[i].bodyId );
+		if ( body->flags & b3_preCollide )
+		{
+			continue;
+		}
+
+		b3Vec3 d;
+		float grow;
+		b3SweepReach( world, i, timeStep, &d, &grow );
+		bool moving = b3LengthSquared( d ) != 0.0f || grow != 0.0f;
+
+		int shapeId = body->headShapeId;
+		while ( shapeId != B3_NULL_INDEX )
+		{
+			const b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+			shapeId = shape->nextShapeId;
+			if ( shape->proxyKey == B3_NULL_INDEX )
+			{
+				continue;
+			}
+
+			b3AABB swept = b3SweptBounds( shape->aabb, d, grow );
+			bool reaches = false;
+			if ( moving )
+			{
+				b3DynamicTree_Query( &marked, swept, B3_DEFAULT_MASK_BITS, false, b3SweepReachCallback, &reaches );
+			}
+			b3FitFatBounds( world, shape, reaches ? swept : shape->aabb );
+		}
+	}
+	b3DynamicTree_Destroy( &marked );
+
+	b3DynamicTree_Refit( broadPhase->trees + b3_kinematicBody );
+	b3DynamicTree_Refit( broadPhase->trees + b3_dynamicBody );
+	b3ValidateBroadPhase( broadPhase );
+}
+
+void b3World_Collide( b3WorldId worldId, float timeStep )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	b3TracyCZoneNC( world_collide, "Collide", b3_colorBox2DGreen, true );
+
+	timeStep = b3IsValidFloat( timeStep ) && timeStep > 0.0f ? timeStep : 0.0f;
+	world->preCollideTime = timeStep;
+	b3RefreshPreCollideBodies( world );
+	if ( world->preCollideSweep && timeStep > 0.0f && world->preCollideBodies.count > 0 )
+	{
+		b3SweepAwakeBounds( world, timeStep );
+	}
+
+	b3RunStep( world, worldId, timeStep, 0, true );
+	b3TracyCZoneEnd( world_collide );
+}
+
+void b3World_EnablePreCollideSweep( b3WorldId worldId, bool flag )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	B3_REC( world, WorldEnablePreCollideSweep, worldId, flag );
+	world->preCollideSweep = flag;
+}
+
+bool b3World_IsPreCollideSweepEnabled( b3WorldId worldId )
+{
+	b3World* world = b3GetWorldFromId( worldId );
+	return world != NULL && world->preCollideSweep;
 }
 
 b3TaskBatch b3World_BeginStep( b3WorldId worldId, float timeStep, int subStepCount )
@@ -1673,7 +2168,7 @@ b3TaskBatch b3World_BeginStep( b3WorldId worldId, float timeStep, int subStepCou
 		return (b3TaskBatch){ 0 };
 	}
 
-	return b3StartStep( world, worldId, timeStep, subStepCount, false );
+	return b3StartStep( world, worldId, timeStep, subStepCount, false, false );
 }
 
 b3TaskBatch b3World_ContinueStep( b3WorldId worldId )

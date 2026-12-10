@@ -211,6 +211,9 @@ typedef struct b3StepContext
 	bool joinTree;
 	bool signalSemaphores;
 
+	// b3World_Collide: find pairs and update the marked bodies' contacts, then stop.
+	bool collideOnly;
+
 	int batchTaskBase;
 	int batchTaskCount;
 	int taskCount;

@@ -2121,6 +2121,402 @@ static int TestOverlapStaticDuringStep( void )
 	return 0;
 }
 
+// A stack of three boxes on the ground and a sphere dropped on it. Every dynamic body is marked for
+// b3World_Collide when `mark` is set.
+typedef struct PreCollideScene
+{
+	b3WorldId worldId;
+	b3BodyId bodies[4];
+} PreCollideScene;
+
+static PreCollideScene MakePreCollideScene( bool mark )
+{
+	PreCollideScene scene;
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	scene.worldId = b3CreateWorld( &worldDef );
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.position = (b3Pos){ 0.0f, -0.5f, 0.0f };
+	b3BodyId groundId = b3CreateBody( scene.worldId, &bodyDef );
+	b3BoxHull groundBox = b3MakeBoxHull( 10.0f, 0.5f, 10.0f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3CreateHullShape( groundId, &shapeDef, &groundBox.base );
+
+	shapeDef.enableContactEvents = true;
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	bodyDef.type = b3_dynamicBody;
+	for ( int i = 0; i < 3; ++i )
+	{
+		bodyDef.position = (b3Pos){ 0.1f * (float)i, 0.5f + (float)i, 0.0f };
+		scene.bodies[i] = b3CreateBody( scene.worldId, &bodyDef );
+		b3CreateHullShape( scene.bodies[i], &shapeDef, &box.base );
+	}
+
+	bodyDef.position = (b3Pos){ 0.2f, 5.0f, 0.1f };
+	bodyDef.linearVelocity = (b3Vec3){ 0.0f, -4.0f, 0.0f };
+	scene.bodies[3] = b3CreateBody( scene.worldId, &bodyDef );
+	b3Sphere sphere = { { 0.0f, 0.0f, 0.0f }, 0.4f };
+	b3CreateSphereShape( scene.bodies[3], &shapeDef, &sphere );
+
+	for ( int i = 0; i < 4 && mark; ++i )
+	{
+		b3Body_EnablePreCollide( scene.bodies[i], true );
+	}
+
+	return scene;
+}
+
+static int ContactPointCount( b3BodyId bodyId )
+{
+	b3ContactData data[8];
+	int count = b3Body_GetContactData( bodyId, data, 8 );
+	int points = 0;
+	for ( int i = 0; i < count; ++i )
+	{
+		for ( int j = 0; j < data[i].manifoldCount; ++j )
+		{
+			points += data[i].manifolds[j].pointCount;
+		}
+	}
+	return points;
+}
+
+// The points of a body's contacts match: the geometry, and the impulses when `impulses` is set.
+static bool SameContacts( b3BodyId a, b3BodyId b, bool impulses )
+{
+	b3ContactData dataA[8], dataB[8];
+	int countA = b3Body_GetContactData( a, dataA, 8 );
+	int countB = b3Body_GetContactData( b, dataB, 8 );
+	if ( countA != countB )
+	{
+		return false;
+	}
+
+	for ( int i = 0; i < countA; ++i )
+	{
+		if ( dataA[i].manifoldCount != dataB[i].manifoldCount )
+		{
+			return false;
+		}
+
+		for ( int j = 0; j < dataA[i].manifoldCount; ++j )
+		{
+			const b3Manifold* ma = dataA[i].manifolds + j;
+			const b3Manifold* mb = dataB[i].manifolds + j;
+			if ( ma->pointCount != mb->pointCount || memcmp( &ma->normal, &mb->normal, sizeof( b3Vec3 ) ) != 0 )
+			{
+				return false;
+			}
+
+			for ( int k = 0; k < ma->pointCount; ++k )
+			{
+				const b3ManifoldPoint* pa = ma->points + k;
+				const b3ManifoldPoint* pb = mb->points + k;
+				if ( pa->featureId != pb->featureId || pa->separation != pb->separation ||
+					 memcmp( &pa->anchorA, &pb->anchorA, sizeof( b3Vec3 ) ) != 0 ||
+					 memcmp( &pa->anchorB, &pb->anchorB, sizeof( b3Vec3 ) ) != 0 )
+				{
+					return false;
+				}
+
+				if ( impulses && ( pa->normalImpulse != pb->normalImpulse || pa->totalNormalImpulse != pb->totalNormalImpulse ) )
+				{
+					return false;
+				}
+			}
+		}
+	}
+
+	return true;
+}
+
+// b3World_Collide updates the marked bodies' contacts before the step. With every dynamic body marked, a world that
+// calls it before each step matches one that does not, bit for bit: the manifolds it makes are the ones the step
+// would make, the step keeps them, warm starting carries the same impulses and the contact events are the same.
+static int PreCollideTest( void )
+{
+	PreCollideScene early = MakePreCollideScene( true );
+	PreCollideScene plain = MakePreCollideScene( false );
+	ENSURE( b3Body_IsPreCollideEnabled( early.bodies[3] ) );
+	ENSURE( b3Body_IsPreCollideEnabled( plain.bodies[3] ) == false );
+
+	int sphereSeenEarly = 0;
+	int sphereLast = 0;
+	for ( int i = 0; i < 90; ++i )
+	{
+		b3World_Collide( early.worldId, 1.0f / 60.0f );
+
+		// The sphere's landing is in its contacts before the step that resolves it.
+		int spherePoints = ContactPointCount( early.bodies[3] );
+		if ( spherePoints > 0 && sphereLast == 0 )
+		{
+			sphereSeenEarly += 1;
+		}
+
+		b3World_Step( early.worldId, 1.0f / 60.0f, 4 );
+		b3World_Step( plain.worldId, 1.0f / 60.0f, 4 );
+		sphereLast = ContactPointCount( early.bodies[3] );
+
+		for ( int j = 0; j < 4; ++j )
+		{
+			b3WorldTransform xa = b3Body_GetTransform( early.bodies[j] );
+			b3WorldTransform xb = b3Body_GetTransform( plain.bodies[j] );
+			ENSURE( memcmp( &xa, &xb, sizeof( b3WorldTransform ) ) == 0 );
+			ENSURE( SameContacts( early.bodies[j], plain.bodies[j], true ) );
+		}
+
+		b3ContactEvents ea = b3World_GetContactEvents( early.worldId );
+		b3ContactEvents eb = b3World_GetContactEvents( plain.worldId );
+		ENSURE( ea.beginCount == eb.beginCount );
+		ENSURE( ea.endCount == eb.endCount );
+	}
+
+	ENSURE( sphereSeenEarly > 0 );
+
+	// A marked body destroyed and a new body made in its slot: the next call finds the marks again.
+	b3DestroyBody( early.bodies[3] );
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ 3.0f, 0.5f, 0.0f };
+	b3BodyId other = b3CreateBody( early.worldId, &bodyDef );
+	ENSURE( b3Body_IsPreCollideEnabled( other ) == false );
+	b3World_Collide( early.worldId, 1.0f / 60.0f );
+	b3World_Step( early.worldId, 1.0f / 60.0f, 4 );
+
+	b3DestroyWorld( early.worldId );
+	b3DestroyWorld( plain.worldId );
+	return 0;
+}
+
+// The fewest separation of a body's contact points (FLT_MAX for none) and their count.
+static float MinContactSeparation( b3BodyId bodyId, int* pointCount )
+{
+	b3ContactData data[8];
+	int count = b3Body_GetContactData( bodyId, data, 8 );
+	float least = FLT_MAX;
+	*pointCount = 0;
+	for ( int i = 0; i < count; ++i )
+	{
+		for ( int j = 0; j < data[i].manifoldCount; ++j )
+		{
+			const b3Manifold* m = data[i].manifolds + j;
+			for ( int k = 0; k < m->pointCount; ++k )
+			{
+				least = b3MinFloat( least, m->points[k].separation );
+				*pointCount += 1;
+			}
+		}
+	}
+	return least;
+}
+
+typedef struct SweepScene
+{
+	b3WorldId worldId;
+	b3BodyId resting, falling, passing;
+} SweepScene;
+
+// A box resting on the ground, marked, and two unmarked boxes 0.3 above its top falling at 12 m/s: one onto it, one
+// beside it that misses it by 0.2.
+static SweepScene MakeSweepScene( bool sweep )
+{
+	SweepScene scene;
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	scene.worldId = b3CreateWorld( &worldDef );
+	b3World_EnablePreCollideSweep( scene.worldId, sweep );
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.position = (b3Pos){ 0.0f, -0.5f, 0.0f };
+	b3BodyId groundId = b3CreateBody( scene.worldId, &bodyDef );
+	b3BoxHull groundBox = b3MakeBoxHull( 10.0f, 0.5f, 10.0f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	shapeDef.enableContactEvents = true;
+	b3CreateHullShape( groundId, &shapeDef, &groundBox.base );
+
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ 0.0f, 0.5f, 0.0f };
+	scene.resting = b3CreateBody( scene.worldId, &bodyDef );
+	b3CreateHullShape( scene.resting, &shapeDef, &box.base );
+	b3Body_EnablePreCollide( scene.resting, true );
+	for ( int i = 0; i < 10; ++i )
+	{
+		b3World_Step( scene.worldId, 1.0f / 24.0f, 4 );
+	}
+
+	bodyDef.linearVelocity = (b3Vec3){ 0.0f, -12.0f, 0.0f };
+	bodyDef.position = (b3Pos){ 0.0f, 1.8f, 0.0f };
+	scene.falling = b3CreateBody( scene.worldId, &bodyDef );
+	b3CreateHullShape( scene.falling, &shapeDef, &box.base );
+	bodyDef.position = (b3Pos){ 1.2f, 1.8f, 0.0f };
+	scene.passing = b3CreateBody( scene.worldId, &bodyDef );
+	b3CreateHullShape( scene.passing, &shapeDef, &box.base );
+	return scene;
+}
+
+// The bounds the sweep grew shrink back once the bodies no longer reach the marked one, so their pairs go: a body
+// that stops short does not keep its large bounds.
+static int PreCollideSweepShrinkTest( void )
+{
+	const float dt = 1.0f / 24.0f;
+	SweepScene scene = MakeSweepScene( true );
+	b3World_Collide( scene.worldId, dt );
+
+	// The resting box's pairs with the ground and with the box falling onto it.
+	ENSURE( b3World_GetCounters( scene.worldId ).contactCount == 2 );
+
+	b3BodyId stopped[] = { scene.falling, scene.passing };
+	for ( int i = 0; i < 2; ++i )
+	{
+		b3Body_SetGravityScale( stopped[i], 0.0f );
+		b3Body_SetLinearVelocity( stopped[i], b3Vec3_zero );
+	}
+	b3World_Collide( scene.worldId, dt );
+	b3World_Step( scene.worldId, dt, 4 );
+	ENSURE( b3World_GetCounters( scene.worldId ).contactCount == 1 );
+
+	b3DestroyWorld( scene.worldId );
+	return 0;
+}
+
+// b3World_EnablePreCollideSweep: b3World_Collide finds the pair of a marked body and a fast one that reaches it within
+// the time step, though their bounds do not overlap yet, and the contact keeps the points where they will meet at
+// their separation now. Without it the fast box has no contact before the step. The step then moves the two as it
+// would without the contact (the fast box sinks into the resting one either way), and the contact does not end. A
+// box that passes beside it gets no points and keeps its speed.
+static int PreCollideSweepTest( void )
+{
+	const float dt = 1.0f / 24.0f;
+	SweepScene swept = MakeSweepScene( true );
+	SweepScene plain = MakeSweepScene( false );
+	ENSURE( b3World_IsPreCollideSweepEnabled( swept.worldId ) );
+	ENSURE( b3World_IsPreCollideSweepEnabled( plain.worldId ) == false );
+
+	b3World_Collide( swept.worldId, dt );
+	b3World_Collide( plain.worldId, dt );
+
+	int points = 0;
+	float least = MinContactSeparation( swept.falling, &points );
+	ENSURE( points > 0 );
+	ENSURE( b3AbsFloat( least - 0.3f ) < 0.02f );
+	MinContactSeparation( plain.falling, &points );
+	ENSURE( points == 0 );
+	MinContactSeparation( swept.passing, &points );
+	ENSURE( points == 0 );
+
+	b3ContactData data[4];
+	ENSURE( b3Body_GetContactData( swept.falling, data, 4 ) == 1 );
+	ENSURE( data[0].apart );
+
+	b3World_Step( swept.worldId, dt, 4 );
+	b3World_Step( plain.worldId, dt, 4 );
+
+	// The resting box's top is at 1, so the falling one would rest on it at 1.5.
+	float sweptY = (float)b3Body_GetPosition( swept.falling ).y;
+	float plainY = (float)b3Body_GetPosition( plain.falling ).y;
+	ENSURE( plainY < 1.5f - 0.1f );
+	ENSURE( b3AbsFloat( sweptY - plainY ) < 1e-4f );
+	ENSURE( b3World_GetContactEvents( swept.worldId ).endCount == 0 );
+
+	// Held only by the sweep, the contact has no begin event until the boxes meet.
+	ENSURE( b3World_GetContactEvents( swept.worldId ).beginCount == 0 );
+
+	b3Vec3 v = b3Body_GetLinearVelocity( swept.passing );
+	ENSURE( b3AbsFloat( v.x ) < 1e-4f && v.y < -12.0f );
+
+	b3World_Collide( swept.worldId, dt );
+	b3World_Step( swept.worldId, dt, 4 );
+	ENSURE( b3World_GetContactEvents( swept.worldId ).beginCount >= 1 );
+
+	b3World_EnablePreCollideSweep( swept.worldId, false );
+	ENSURE( b3World_IsPreCollideSweepEnabled( swept.worldId ) == false );
+
+	b3DestroyWorld( swept.worldId );
+	b3DestroyWorld( plain.worldId );
+
+	// A mesh floor: its triangles are gathered where the box will be, not only around where it is.
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_EnablePreCollideSweep( worldId, true );
+
+	b3MeshData* grid = b3CreateGridMesh( 4, 4, 2.0f, 0, true );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	b3BodyId floorId = b3CreateBody( worldId, &bodyDef );
+	b3CreateMeshShape( floorId, &shapeDef, grid, (b3Vec3){ 1.0f, 1.0f, 1.0f } );
+
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ 0.5f, 0.8f, 0.5f };
+	bodyDef.linearVelocity = (b3Vec3){ 0.0f, -12.0f, 0.0f };
+	b3BodyId boxId = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( boxId, &shapeDef, &box.base );
+	b3Body_EnablePreCollide( boxId, true );
+
+	b3World_Collide( worldId, dt );
+	least = MinContactSeparation( boxId, &points );
+	ENSURE( points > 0 );
+	ENSURE( b3AbsFloat( least - 0.3f ) < 0.02f );
+
+	b3DestroyWorld( worldId );
+	b3DestroyMesh( grid );
+	return 0;
+}
+
+// A swept contact leaves the bounce as it is: a marked box dropped 2 on the ground (bounce 0.65) rises as high as one in
+// a world without the sweep. With this size and gravity it reaches the ground in the last substep of a step.
+static float SweepBouncePeak( bool sweep )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity.y = -9.80665f;
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_EnablePreCollideSweep( worldId, sweep );
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.position = (b3Pos){ 0.0f, -0.5f, 0.0f };
+	b3BodyId groundId = b3CreateBody( worldId, &bodyDef );
+	b3BoxHull groundBox = b3MakeBoxHull( 10.0f, 0.5f, 10.0f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3CreateHullShape( groundId, &shapeDef, &groundBox.base );
+
+	b3BoxHull box = b3MakeBoxHull( 0.25f, 0.25f, 0.25f );
+	shapeDef.baseMaterial.restitution = 0.65f;
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ 0.0f, 2.25f, 0.0f };
+	b3BodyId boxId = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( boxId, &shapeDef, &box.base );
+	b3Body_EnablePreCollide( boxId, true );
+
+	const float dt = 1.0f / 24.0f;
+	float last = (float)b3Body_GetPosition( boxId ).y;
+	float peak = 0.0f;
+	bool rising = false;
+	for ( int i = 0; i < 48; ++i )
+	{
+		b3World_Collide( worldId, dt );
+		b3World_Step( worldId, dt, 4 );
+		float y = (float)b3Body_GetPosition( boxId ).y;
+		rising = rising || y > last + 1e-5f;
+		if ( rising )
+		{
+			peak = b3MaxFloat( peak, y - 0.25f );
+		}
+		last = y;
+	}
+
+	b3DestroyWorld( worldId );
+	return peak;
+}
+
+static int PreCollideSweepBounceTest( void )
+{
+	float swept = SweepBouncePeak( true );
+	float plain = SweepBouncePeak( false );
+	ENSURE( plain > 0.5f );
+	ENSURE( b3AbsFloat( swept - plain ) < 1e-3f * plain );
+	return 0;
+}
+
 int WorldTest( void )
 {
 	RUN_SUBTEST( HelloWorld );
@@ -2152,6 +2548,10 @@ int WorldTest( void )
 	RUN_SUBTEST( TestCompoundShapeCount );
 	RUN_SUBTEST( BodySimLocatorTest );
 	RUN_SUBTEST( TestOverlapStaticDuringStep );
+	RUN_SUBTEST( PreCollideTest );
+	RUN_SUBTEST( PreCollideSweepTest );
+	RUN_SUBTEST( PreCollideSweepBounceTest );
+	RUN_SUBTEST( PreCollideSweepShrinkTest );
 
 	return 0;
 }

@@ -364,6 +364,11 @@ void b3DestroyBody( b3BodyId bodyId )
 
 	b3Body* body = b3GetBodyFullId( world, bodyId );
 
+	if ( body->flags & b3_preCollide )
+	{
+		world->preCollideStale = true;
+	}
+
 	// Wake bodies attached to this body, even if this body is static.
 	bool wakeBodies = true;
 
@@ -498,6 +503,7 @@ int b3Body_GetContactData( b3BodyId bodyId, b3ContactData* contactData, int capa
 			contactData[index].shapeIdB = (b3ShapeId){ shapeB->id + 1, bodyId.world0, shapeB->generation };
 			contactData[index].manifolds = contact->manifolds;
 			contactData[index].manifoldCount = contact->manifoldCount;
+			contactData[index].apart = ( contact->flags & b3_contactApartFlag ) != 0;
 			index += 1;
 		}
 
@@ -2434,6 +2440,35 @@ bool b3Body_IsBullet( b3BodyId bodyId )
 	b3World* world = b3GetWorld( bodyId.world0 );
 	b3Body* body = b3GetBodyFullId( world, bodyId );
 	return ( body->flags & b3_isBullet ) != 0;
+}
+
+void b3Body_EnablePreCollide( b3BodyId bodyId, bool flag )
+{
+	b3World* world = b3GetUnlockedWorld( bodyId.world0 );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	B3_REC( world, BodyEnablePreCollide, bodyId, flag );
+
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+	uint32_t newFlag = flag ? b3_preCollide : 0;
+	if ( ( body->flags & b3_preCollide ) == newFlag )
+	{
+		return;
+	}
+
+	body->flags = ( body->flags & ~b3_preCollide ) | newFlag;
+	b3SyncBodyFlags( world, body );
+	world->preCollideStale = true;
+}
+
+bool b3Body_IsPreCollideEnabled( b3BodyId bodyId )
+{
+	b3World* world = b3GetWorld( bodyId.world0 );
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+	return ( body->flags & b3_preCollide ) != 0;
 }
 
 void b3Body_AllowFastRotation( b3BodyId bodyId, bool flag )
