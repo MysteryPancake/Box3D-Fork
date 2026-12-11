@@ -201,17 +201,23 @@ and a static one gets zero.
 **Problem.** Upstream keeps a static array of `B3_MAX_WORLDS` whole worlds (about 5.9 KB each), so a large cap costs its
 full size up front, and an application that keeps many worlds alive has to choose a cap at compile time.
 
-**Fix.** `b3_worldPages` is a table of pointers to pages of `B3_WORLD_PAGE_SIZE` (64) worlds. `b3CreateWorld` pops a
-free slot from `b3_freeWorlds` (`b3DestroyWorld` pushes the slot it wipes, and refuses an id whose slot is not in use
-or has another generation, so no slot is pushed twice) and, if none is free, `calloc`s the next page and pushes its
-other slots; pages are never freed or moved, so a `b3World*` stays valid while other worlds are created.
+**Fix.** `b3_worldPages` is a table of pointers to pages of `B3_WORLD_PAGE_SIZE` (64) worlds. `b3CreateWorld` takes
+the lowest free slot, skipping full pages by `b3_pageWorldCounts` and `calloc`ing the page if it has none.
+`b3DestroyWorld` refuses an id whose slot is not in use or has another generation, and frees a page with its last world,
+so no memory is held while no world exists. A page never moves, so a `b3World*` stays valid while other worlds are
+created and destroyed. A freed page's newest slot generation (the one furthest ahead of the page's starting generation,
+counted with wraparound) is kept in `b3_pageGenerations` and given to its slots when it is allocated again, so old ids
+stay invalid.
 `box3d.natvis` hard-codes the page size. Pages are outside the user allocator and `b3GetByteCount`, as the
 static array was. `b3WorldSlot` is the lookup for ids Box3D handed out; `b3TryGetWorldSlot` returns NULL for an index out
 of range or on an unallocated page and is what the `*_IsValid` functions use, so a stale or garbage id is invalid rather
-than a crash. `B3_MAX_WORLDS` defaults to 65534, the most a 16-bit world index allows.
+than a crash. Only they survive a stale id: the other functions reach a freed page through `b3WorldSlot`, which only
+asserts. Since a page can be freed, they must not check an id while another thread destroys a world.
+`B3_MAX_WORLDS` defaults to 65534, the most a 16-bit world index allows.
 
-**Tests.** `TestWorldRecycle` (`test/test_world.c`) creates 160 worlds (three pages) and checks ids on an unallocated page
-are invalid.
+**Tests.** `TestWorldRecycle` (`test/test_world.c`) creates and destroys 160 worlds (three pages) repeatedly and checks
+that an id from a freed page and ids on an unallocated page are invalid. `TestWorldGenerationWrap` frees a page while
+another holds a world, and runs one world through more than 65536 create and destroy cycles, past the 16-bit generation.
 
 ## Refitting a mesh (`src/mesh.c`, `include/box3d/collision.h`)
 

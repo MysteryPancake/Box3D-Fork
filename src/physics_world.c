@@ -37,19 +37,19 @@
 _Static_assert( B3_MAX_WORLDS > 0, "must be 1 or more" );
 _Static_assert( B3_MAX_WORLDS < UINT16_MAX, "B3_MAX_WORLDS limit exceeded" );
 
-// Worlds live in pages of B3_WORLD_PAGE_SIZE, allocated zeroed the first time a slot in them is needed and never freed
-// or moved, so a world pointer stays valid while other worlds are created. Like a static array they are outside the
-// user allocator and b3GetByteCount.
+// Worlds live in pages of B3_WORLD_PAGE_SIZE, allocated zeroed when a slot in them is needed and freed when the last
+// world in them is destroyed. A page never moves, so a world pointer stays valid while other worlds are created and
+// destroyed. Like a static array they are outside the user allocator and b3GetByteCount. Since a page can be freed, the
+// *_IsValid functions must not check an id while another thread destroys a world, and only they survive a stale id.
 // box3d.natvis indexes the pages with the page size as a literal: keep it in step with this.
 #define B3_WORLD_PAGE_SHIFT 6
 #define B3_WORLD_PAGE_SIZE ( 1 << B3_WORLD_PAGE_SHIFT )
 #define B3_WORLD_PAGE_MASK ( B3_WORLD_PAGE_SIZE - 1 )
 #define B3_WORLD_PAGE_COUNT ( ( B3_MAX_WORLDS + B3_WORLD_PAGE_MASK ) >> B3_WORLD_PAGE_SHIFT )
 b3World* b3_worldPages[B3_WORLD_PAGE_COUNT];
-static int b3_worldSlotCount; // slots in allocated pages, at most B3_MAX_WORLDS
-// Free slots in allocated pages, a stack so creating a world does not scan the slots
-static uint16_t b3_freeWorlds[B3_MAX_WORLDS];
-static int b3_freeWorldCount;
+static uint8_t b3_pageWorldCounts[B3_WORLD_PAGE_COUNT]; // slots in use in each page
+// The generation the slots of a page start from when it is allocated, so ids from before it was freed stay invalid
+static uint16_t b3_pageGenerations[B3_WORLD_PAGE_COUNT];
 b3AtomicInt b3_worldCount;
 int b3_maxWorldCount;
 
@@ -60,7 +60,7 @@ static inline b3World* b3WorldSlot( int index )
 	return b3_worldPages[index >> B3_WORLD_PAGE_SHIFT] + ( index & B3_WORLD_PAGE_MASK );
 }
 
-// The slot of any world index, or NULL when it is out of range or its page was never allocated
+// The slot of any world index, or NULL when it is out of range or its page is not allocated
 static inline b3World* b3TryGetWorldSlot( int index )
 {
 	if ( index < 0 || B3_MAX_WORLDS <= index )
@@ -260,32 +260,47 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 	B3_ASSERT( B3_LINEAR_SLOP <= B3_MESH_REST_OFFSET );
 	B3_ASSERT( B3_MESH_REST_OFFSET < B3_SPECULATIVE_DISTANCE );
 
+	// The lowest free slot. A page's slots are only scanned when it has one free.
 	int worldId = B3_NULL_INDEX;
-	if ( b3_freeWorldCount > 0 )
+	for ( int pageIndex = 0; pageIndex < B3_WORLD_PAGE_COUNT; ++pageIndex )
 	{
-		worldId = b3_freeWorlds[--b3_freeWorldCount];
-	}
-	else if ( b3_worldSlotCount < B3_MAX_WORLDS )
-	{
-		// Every allocated slot is in use: add a page. Its pointer is stored before any id in it is handed out.
-		b3World* page = calloc( B3_WORLD_PAGE_SIZE, sizeof( b3World ) );
+		int pageStart = pageIndex << B3_WORLD_PAGE_SHIFT;
+		int slotCount = b3MinInt( B3_WORLD_PAGE_SIZE, B3_MAX_WORLDS - pageStart );
+		if ( b3_pageWorldCounts[pageIndex] == slotCount )
+		{
+			continue;
+		}
+
+		b3World* page = b3_worldPages[pageIndex];
 		if ( page == NULL )
 		{
-			b3Log( "out of memory allocating a page of worlds" );
-			B3_ASSERT( false );
-			return (b3WorldId){ 0 };
+			page = calloc( B3_WORLD_PAGE_SIZE, sizeof( b3World ) );
+			if ( page == NULL )
+			{
+				b3Log( "out of memory allocating a page of worlds" );
+				B3_ASSERT( false );
+				return (b3WorldId){ 0 };
+			}
+
+			for ( int i = 0; i < B3_WORLD_PAGE_SIZE; ++i )
+			{
+				page[i].generation = b3_pageGenerations[pageIndex];
+			}
+
+			// Stored before any id in it is handed out
+			b3_worldPages[pageIndex] = page;
 		}
 
-		worldId = b3_worldSlotCount;
-		b3_worldPages[worldId >> B3_WORLD_PAGE_SHIFT] = page;
-		int slotEnd = b3MinInt( worldId + B3_WORLD_PAGE_SIZE, B3_MAX_WORLDS );
-
-		// The page's other slots go on the free stack, lowest on top
-		for ( int i = slotEnd - 1; i > worldId; --i )
+		int slot = 0;
+		while ( page[slot].inUse )
 		{
-			b3_freeWorlds[b3_freeWorldCount++] = (uint16_t)i;
+			slot += 1;
 		}
-		b3_worldSlotCount = slotEnd;
+
+		B3_ASSERT( slot < slotCount );
+		b3_pageWorldCounts[pageIndex] += 1;
+		worldId = pageStart + slot;
+		break;
 	}
 
 	if ( worldId == B3_NULL_INDEX )
@@ -635,7 +650,26 @@ void b3DestroyWorld( b3WorldId worldId )
 	memset( world, 0, sizeof( b3World ) );
 	world->generation = generation + 1;
 
-	b3_freeWorlds[b3_freeWorldCount++] = (uint16_t)( worldId.index1 - 1 );
+	// Free the page with its last world
+	int pageIndex = ( worldId.index1 - 1 ) >> B3_WORLD_PAGE_SHIFT;
+	b3_pageWorldCounts[pageIndex] -= 1;
+	if ( b3_pageWorldCounts[pageIndex] == 0 )
+	{
+		// Every slot started from the page's generation and only counts up from it, so the newest is the one furthest
+		// ahead, measured with wraparound
+		b3World* page = b3_worldPages[pageIndex];
+		uint16_t startGeneration = b3_pageGenerations[pageIndex];
+		uint16_t maxAdvance = 0;
+		for ( int i = 0; i < B3_WORLD_PAGE_SIZE; ++i )
+		{
+			uint16_t advance = (uint16_t)( page[i].generation - startGeneration );
+			maxAdvance = advance > maxAdvance ? advance : maxAdvance;
+		}
+
+		b3_pageGenerations[pageIndex] = (uint16_t)( startGeneration + maxAdvance );
+		b3_worldPages[pageIndex] = NULL;
+		free( page );
+	}
 
 	// b3Log( "Destroyed world %d", worldId.index1 - 1 );
 }

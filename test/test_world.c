@@ -218,6 +218,7 @@ int TestWorldRecycle( void )
 	int count = 100;
 
 	b3WorldId worldIds[WORLD_COUNT];
+	b3WorldId staleId = b3_nullWorldId;
 
 	for ( int i = 0; i < count; ++i )
 	{
@@ -226,6 +227,9 @@ int TestWorldRecycle( void )
 		{
 			worldIds[j] = b3CreateWorld( &worldDef );
 			ENSURE( b3World_IsValid( worldIds[j] ) == true );
+
+			// Every page was freed at the end of the last round: its ids stay invalid in the new one
+			ENSURE( b3World_IsValid( staleId ) == false );
 
 			b3BodyDef bodyDef = b3DefaultBodyDef();
 			b3CreateBody( worldIds[j], &bodyDef );
@@ -242,6 +246,8 @@ int TestWorldRecycle( void )
 			}
 		}
 
+		staleId = worldIds[0];
+
 		for ( int j = WORLD_COUNT - 1; j >= 0; --j )
 		{
 			b3DestroyWorld( worldIds[j] );
@@ -251,13 +257,62 @@ int TestWorldRecycle( void )
 	}
 
 #if B3_MAX_WORLDS > 192
-	// Ids whose world page was never allocated (the loop fills the first three pages) are invalid, not a crash
+	// Ids whose world page is not allocated (the loop only fills the first three pages) are invalid, not a crash
 	ENSURE( b3World_IsValid( (b3WorldId){ B3_MAX_WORLDS, 0 } ) == false );
 	ENSURE( b3Body_IsValid( (b3BodyId){ 1, B3_MAX_WORLDS - 1, 0 } ) == false );
 	ENSURE( b3Shape_IsValid( (b3ShapeId){ 1, B3_MAX_WORLDS - 1, 0 } ) == false );
 	ENSURE( b3Joint_IsValid( (b3JointId){ 1, B3_MAX_WORLDS - 1, 0 } ) == false );
 	ENSURE( b3Contact_IsValid( (b3ContactId){ 1, B3_MAX_WORLDS - 1, 0, 0 } ) == false );
 #endif
+
+	return 0;
+}
+
+// A page freed while another holds a world, and one slot taken through every 16-bit generation
+int TestWorldGenerationWrap( void )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+
+#if B3_MAX_WORLDS > 64
+	{
+		// Fill the first page and put one world on the second, then free the second page alone
+		b3WorldId worldIds[65];
+		for ( int i = 0; i < 65; ++i )
+		{
+			worldIds[i] = b3CreateWorld( &worldDef );
+			ENSURE( b3World_IsValid( worldIds[i] ) == true );
+		}
+
+		b3WorldId staleId = worldIds[64];
+		b3DestroyWorld( staleId );
+		ENSURE( b3World_IsValid( staleId ) == false );
+		ENSURE( b3World_IsValid( worldIds[0] ) == true );
+
+		worldIds[64] = b3CreateWorld( &worldDef );
+		ENSURE( worldIds[64].index1 == staleId.index1 );
+		ENSURE( worldIds[64].generation != staleId.generation );
+		ENSURE( b3World_IsValid( worldIds[64] ) == true );
+		ENSURE( b3World_IsValid( staleId ) == false );
+
+		for ( int i = 64; i >= 0; --i )
+		{
+			b3DestroyWorld( worldIds[i] );
+		}
+	}
+#endif
+
+	// More cycles than there are generations, so the slot's generation wraps whatever it started at. The page is freed
+	// every time, and the last world's id must never come back.
+	b3WorldId lastId = b3_nullWorldId;
+	for ( int i = 0; i < UINT16_MAX + 2; ++i )
+	{
+		b3WorldId worldId = b3CreateWorld( &worldDef );
+		ENSURE( b3World_IsValid( worldId ) == true );
+		ENSURE( b3World_IsValid( lastId ) == false );
+		ENSURE( worldId.index1 != lastId.index1 || worldId.generation != lastId.generation );
+		b3DestroyWorld( worldId );
+		lastId = worldId;
+	}
 
 	return 0;
 }
@@ -2819,6 +2874,7 @@ int WorldTest( void )
 	RUN_SUBTEST( DestroyAllBodiesWorld );
 	RUN_SUBTEST( TestIsValid );
 	RUN_SUBTEST( TestWorldRecycle );
+	RUN_SUBTEST( TestWorldGenerationWrap );
 	RUN_SUBTEST( TestDestroyWorldTwice );
 	RUN_SUBTEST( TestWorldCoverage );
 	RUN_SUBTEST( TestExplosion );
