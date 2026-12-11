@@ -2354,8 +2354,7 @@ static SweepScene MakeSweepScene( bool sweep )
 	return scene;
 }
 
-// The bounds the sweep grew shrink back once the bodies no longer reach the marked one, so their pairs go: a body
-// that stops short does not keep its large bounds.
+// A pair the sweep made goes at the next step: a body that stops short of a marked one keeps no contact with it.
 static int PreCollideSweepShrinkTest( void )
 {
 	const float dt = 1.0f / 24.0f;
@@ -2463,8 +2462,7 @@ static int PreCollideSweepTest( void )
 	return 0;
 }
 
-// With more marked shapes than moving unmarked ones the sweep looks the pairs up from the marked side: a box falling
-// onto one of several marked ones still has its points before the step.
+// A box falling onto one of several marked ones, itself unmarked: the marked one finds it.
 static int PreCollideSweepManyMarkedTest( void )
 {
 	const float dt = 1.0f / 24.0f;
@@ -2497,6 +2495,161 @@ static int PreCollideSweepManyMarkedTest( void )
 	ENSURE( b3AbsFloat( least - 0.3f ) < 0.02f );
 
 	b3DestroyWorld( worldId );
+	return 0;
+}
+
+// Boxes falling together move as one, so the sweep measures the others from their motion: the floor under them and a
+// box resting on it in the way of one are still found.
+static int PreCollideSweepGroupTest( void )
+{
+	const float dt = 1.0f / 24.0f;
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_EnablePreCollideSweep( worldId, true );
+
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.position = (b3Pos){ 0.0f, -0.5f, 0.0f };
+	b3BodyId floorId = b3CreateBody( worldId, &bodyDef );
+	b3BoxHull floorBox = b3MakeBoxHull( 50.0f, 0.5f, 50.0f );
+	b3CreateHullShape( floorId, &shapeDef, &floorBox.base );
+
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.gravityScale = 0.0f;
+	bodyDef.position = (b3Pos){ 0.0f, 0.5f, 0.0f };
+	b3BodyId restingId = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( restingId, &shapeDef, &box.base );
+	b3Body_EnablePreCollide( restingId, true );
+
+	// The first falls onto the resting box, the rest onto the floor, each 0.3 above where it lands.
+	b3BodyId fallingIds[8];
+	bodyDef.linearVelocity = (b3Vec3){ 0.0f, -12.0f, 0.0f };
+	for ( int i = 0; i < 8; ++i )
+	{
+		bodyDef.position = (b3Pos){ 3.0f * (float)i, i == 0 ? 1.8f : 0.8f, 0.0f };
+		fallingIds[i] = b3CreateBody( worldId, &bodyDef );
+		b3CreateHullShape( fallingIds[i], &shapeDef, &box.base );
+		b3Body_EnablePreCollide( fallingIds[i], true );
+	}
+
+	b3World_Collide( worldId, dt );
+	for ( int i = 0; i < 8; ++i )
+	{
+		int points = 0;
+		float least = MinContactSeparation( fallingIds[i], &points );
+		ENSURE( points > 0 );
+		ENSURE( b3AbsFloat( least - 0.3f ) < 0.02f );
+	}
+
+	b3DestroyWorld( worldId );
+	return 0;
+}
+
+// The sweep looks for no pair between bodies of one sweep group, and for every other pair as before.
+static int PreCollideSweepNumberTest( void )
+{
+	const float dt = 1.0f / 24.0f;
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_EnablePreCollideSweep( worldId, true );
+
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.gravityScale = 0.0f;
+
+	// Three columns of a box falling onto a resting one: the first pair in one group, the second in two, the third in
+	// none.
+	const int groups[3][2] = { { 1, 1 }, { 1, 2 }, { 0, 0 } };
+	b3BodyId fallingIds[3];
+	for ( int i = 0; i < 3; ++i )
+	{
+		bodyDef.position = (b3Pos){ 3.0f * (float)i, 0.5f, 0.0f };
+		bodyDef.linearVelocity = b3Vec3_zero;
+		b3BodyId restingId = b3CreateBody( worldId, &bodyDef );
+		b3CreateHullShape( restingId, &shapeDef, &box.base );
+		bodyDef.position = (b3Pos){ 3.0f * (float)i, 1.8f, 0.0f };
+		bodyDef.linearVelocity = (b3Vec3){ 0.0f, -12.0f, 0.0f };
+		fallingIds[i] = b3CreateBody( worldId, &bodyDef );
+		b3CreateHullShape( fallingIds[i], &shapeDef, &box.base );
+		b3Body_EnablePreCollide( restingId, true );
+		b3Body_EnablePreCollide( fallingIds[i], true );
+		b3Body_SetSweepGroup( restingId, groups[i][0] );
+		b3Body_SetSweepGroup( fallingIds[i], groups[i][1] );
+		ENSURE( b3Body_GetSweepGroup( fallingIds[i] ) == groups[i][1] );
+	}
+
+	b3World_Collide( worldId, dt );
+	for ( int i = 0; i < 3; ++i )
+	{
+		int points = 0;
+		MinContactSeparation( fallingIds[i], &points );
+		ENSURE( i == 0 ? points == 0 : points > 0 );
+	}
+
+	b3DestroyWorld( worldId );
+	return 0;
+}
+
+// The other ways b3World_Collide finds a pair about to meet: a fast marked box and a slow unmarked one, two fast marked
+// boxes (one pair), and a fast marked box over a static compound, with the child under it alone.
+static int PreCollideSweepPairsTest( void )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = b3Vec3_zero;
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_EnablePreCollideSweep( worldId, true );
+
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+
+	b3CompoundHullDef hulls[2] = {
+		{ .hull = &box.base, .transform = { { 0.0f, 0.0f, 0.0f }, b3Quat_identity }, .material = b3DefaultSurfaceMaterial() },
+		{ .hull = &box.base, .transform = { { 3.0f, 0.0f, 0.0f }, b3Quat_identity }, .material = b3DefaultSurfaceMaterial() },
+	};
+	b3CompoundDef compoundDef = { .hulls = hulls, .hullCount = 2 };
+	b3CompoundData* compound = b3CreateCompound( &compoundDef );
+	ENSURE( compound != NULL );
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.position = (b3Pos){ 20.0f, 0.5f, 0.0f };
+	b3CreateBakedCompoundShape( b3CreateBody( worldId, &bodyDef ), &shapeDef, compound );
+
+	bodyDef.type = b3_dynamicBody;
+	struct
+	{
+		float x, y, speed;
+		bool marked;
+	} boxes[] = {
+		{ 0.0f, 0.5f, 0.0f, false }, { 0.0f, 1.8f, -12.0f, true },	// onto a slow unmarked box
+		{ 10.0f, 0.5f, 6.0f, true }, { 10.0f, 1.8f, -6.0f, true },	// two fast marked ones
+		{ 20.0f, 1.8f, -12.0f, true },								// onto the compound's first child
+	};
+	b3BodyId ids[5];
+	for ( int i = 0; i < 5; ++i )
+	{
+		bodyDef.position = (b3Pos){ boxes[i].x, boxes[i].y, 0.0f };
+		bodyDef.linearVelocity = (b3Vec3){ 0.0f, boxes[i].speed, 0.0f };
+		ids[i] = b3CreateBody( worldId, &bodyDef );
+		b3CreateHullShape( ids[i], &shapeDef, &box.base );
+		b3Body_EnablePreCollide( ids[i], boxes[i].marked );
+	}
+
+	b3World_Collide( worldId, 1.0f / 24.0f );
+	ENSURE( b3World_GetCounters( worldId ).contactCount == 3 );
+	int falling[] = { 1, 3, 4 };
+	for ( int i = 0; i < 3; ++i )
+	{
+		int points = 0;
+		float least = MinContactSeparation( ids[falling[i]], &points );
+		ENSURE( points > 0 );
+		ENSURE( b3AbsFloat( least - 0.3f ) < 0.02f );
+	}
+
+	b3DestroyWorld( worldId );
+	b3DestroyCompound( compound );
 	return 0;
 }
 
@@ -2554,6 +2707,111 @@ static int PreCollideSweepBounceTest( void )
 	return 0;
 }
 
+// A dynamic body of 27 box shapes on the ground with loose boxes against its sides.
+typedef struct SplitScene
+{
+	b3WorldId worldId;
+	b3BodyId body;
+	b3ShapeId shapes[27];
+	b3BodyId loose[18];
+} SplitScene;
+
+static SplitScene MakeSplitScene( void )
+{
+	SplitScene scene;
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	scene.worldId = b3CreateWorld( &worldDef );
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BodyId ground = b3CreateBody( scene.worldId, &bodyDef );
+	b3BoxHull groundBox = b3MakeOffsetBoxHull( 20.0f, 0.5f, 20.0f, (b3Vec3){ 0.0f, -0.5f, 0.0f } );
+	b3CreateHullShape( ground, &shapeDef, &groundBox.base );
+
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ 0.0f, 0.5f, 0.0f };
+	scene.body = b3CreateBody( scene.worldId, &bodyDef );
+	for ( int i = 0; i < 27; ++i )
+	{
+		b3Vec3 offset = { (float)( i % 3 - 1 ), (float)( i / 9 ), (float)( i / 3 % 3 - 1 ) };
+		b3BoxHull box = b3MakeOffsetBoxHull( 0.5f, 0.5f, 0.5f, offset );
+		scene.shapes[i] = b3CreateHullShape( scene.body, &shapeDef, &box.base );
+	}
+
+	b3BoxHull cube = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	for ( int i = 0; i < 18; ++i )
+	{
+		float side = i < 9 ? -2.0f : 2.0f;
+		bodyDef.position = (b3Pos){ side, 0.5f + (float)( i % 9 / 3 ), (float)( i % 3 - 1 ) };
+		scene.loose[i] = b3CreateBody( scene.worldId, &bodyDef );
+		b3CreateHullShape( scene.loose[i], &shapeDef, &cube.base );
+	}
+
+	return scene;
+}
+
+static bool SameTransform( b3BodyId a, b3BodyId b )
+{
+	b3WorldTransform ta = b3Body_GetTransform( a );
+	b3WorldTransform tb = b3Body_GetTransform( b );
+	return ta.p.x == tb.p.x && ta.p.y == tb.p.y && ta.p.z == tb.p.z && ta.q.v.x == tb.q.v.x && ta.q.v.y == tb.q.v.y &&
+		   ta.q.v.z == tb.q.v.z && ta.q.s == tb.q.s;
+}
+
+// b3DestroyShapes leaves the world as b3DestroyShape on each of the shapes in turn does, and replays the same.
+static int DestroyShapesTest( void )
+{
+	SplitScene single = MakeSplitScene();
+	SplitScene bulk = MakeSplitScene();
+	b3Recording* recording = b3CreateRecording( 0 );
+	b3World_StartRecording( bulk.worldId, recording );
+
+	for ( int step = 0; step < 10; ++step )
+	{
+		b3World_Step( single.worldId, 1.0f / 60.0f, 4 );
+		b3World_Step( bulk.worldId, 1.0f / 60.0f, 4 );
+	}
+
+	// Every other shape, last first.
+	b3ShapeId doomed[13];
+	for ( int i = 0; i < 13; ++i )
+	{
+		b3DestroyShape( single.shapes[25 - 2 * i], false );
+		doomed[i] = bulk.shapes[25 - 2 * i];
+	}
+	b3Body_ApplyMassFromShapes( single.body );
+
+	int before = b3World_GetCounters( bulk.worldId ).contactCount;
+	b3DestroyShapes( doomed, 13, true );
+	ENSURE( b3World_GetCounters( bulk.worldId ).contactCount < before );
+	ENSURE( b3World_GetCounters( bulk.worldId ).contactCount == b3World_GetCounters( single.worldId ).contactCount );
+	ENSURE( b3Body_GetShapeCount( bulk.body ) == 14 );
+	ENSURE( b3Shape_IsValid( bulk.shapes[1] ) == false );
+	ENSURE( b3Shape_IsValid( bulk.shapes[0] ) );
+	ENSURE( b3Body_GetMass( bulk.body ) == b3Body_GetMass( single.body ) );
+
+	for ( int step = 0; step < 60; ++step )
+	{
+		b3World_Step( single.worldId, 1.0f / 60.0f, 4 );
+		b3World_Step( bulk.worldId, 1.0f / 60.0f, 4 );
+		ENSURE( b3World_GetCounters( bulk.worldId ).contactCount ==
+				b3World_GetCounters( single.worldId ).contactCount );
+		ENSURE( SameTransform( single.body, bulk.body ) );
+		for ( int i = 0; i < 18; ++i )
+		{
+			ENSURE( SameTransform( single.loose[i], bulk.loose[i] ) );
+		}
+	}
+
+	b3World_StopRecording( bulk.worldId );
+	ENSURE( b3ValidateReplay( b3Recording_GetData( recording ), b3Recording_GetSize( recording ), 1 ) );
+	b3DestroyRecording( recording );
+
+	b3DestroyWorld( single.worldId );
+	b3DestroyWorld( bulk.worldId );
+	return 0;
+}
+
 int WorldTest( void )
 {
 	RUN_SUBTEST( HelloWorld );
@@ -2583,13 +2841,17 @@ int WorldTest( void )
 	RUN_SUBTEST( TestHullDatabase );
 	RUN_SUBTEST( TestEnlargedProxyDestroyed );
 	RUN_SUBTEST( TestCompoundShapeCount );
+	RUN_SUBTEST( DestroyShapesTest );
 	RUN_SUBTEST( BodySimLocatorTest );
 	RUN_SUBTEST( TestOverlapStaticDuringStep );
 	RUN_SUBTEST( PreCollideTest );
 	RUN_SUBTEST( PreCollideSweepTest );
 	RUN_SUBTEST( PreCollideSweepManyMarkedTest );
+	RUN_SUBTEST( PreCollideSweepGroupTest );
+	RUN_SUBTEST( PreCollideSweepNumberTest );
 	RUN_SUBTEST( PreCollideSweepBounceTest );
 	RUN_SUBTEST( PreCollideSweepShrinkTest );
+	RUN_SUBTEST( PreCollideSweepPairsTest );
 
 	return 0;
 }

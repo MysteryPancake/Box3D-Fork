@@ -100,7 +100,8 @@ B3_API void b3World_Collide( b3WorldId worldId, float timeStep );
 /// the pairs of bodies that may meet within it, and a marked body's contact with a convex shape that closes faster
 /// keeps the points where the two would meet, at their separation now. The contact then touches, with
 /// b3ContactData::apart set and no begin event until the shapes meet. The step keeps the solver off the points still
-/// apart, so the bodies move as they would without it (a fast body sinks in and is pushed out after). Off by default.
+/// apart, so the bodies move as they would without it (a fast body sinks in and is pushed out after). A contact whose
+/// shapes' bounds do not overlap yet lasts until the step. Off by default.
 B3_API void b3World_EnablePreCollideSweep( b3WorldId worldId, bool flag );
 
 /// Is b3World_EnablePreCollideSweep on?
@@ -811,6 +812,14 @@ B3_API bool b3Body_IsBullet( b3BodyId bodyId );
 /// Mark this body for b3World_Collide, which updates the contacts of marked bodies before the step.
 B3_API void b3Body_EnablePreCollide( b3BodyId bodyId, bool flag );
 
+/// Give this body a number for the sweep of b3World_Collide (b3World_EnablePreCollideSweep), which looks for no pair
+/// between two bodies with the same one. Zero, the default, is none. The usual pair finding takes no notice of it, so it
+/// is for bodies that a custom filter keeps apart anyway, where it saves the sweep searching among them.
+B3_API void b3Body_SetSweepGroup( b3BodyId bodyId, int group );
+
+/// The number given by b3Body_SetSweepGroup.
+B3_API int b3Body_GetSweepGroup( b3BodyId bodyId );
+
 /// Is this body marked for b3World_Collide?
 B3_API bool b3Body_IsPreCollideEnabled( b3BodyId bodyId );
 
@@ -967,6 +976,13 @@ B3_API b3ShapeId b3CreateBakedCompoundShape( b3BodyId bodyId, b3ShapeDef* def, c
 ///	body are destroyed at once.
 ///	@see b3Body_ApplyMassFromShapes
 B3_API void b3DestroyShape( b3ShapeId shapeId, bool updateBodyMass );
+
+/// Destroy shapes of one body. The result is that of b3DestroyShape on each in order, but the body's contacts are
+/// visited once instead of once a shape, so splitting a body with many shapes and contacts stays cheap.
+/// @param shapeIds valid shapes of one body, none listed twice
+/// @param shapeCount the length of shapeIds
+/// @param updateBodyMass update the body's mass once the shapes are gone
+B3_API void b3DestroyShapes( const b3ShapeId* shapeIds, int shapeCount, bool updateBodyMass );
 
 /// Shape identifier validation. Provides validation for up to 64K allocations.
 B3_API bool b3Shape_IsValid( b3ShapeId id );

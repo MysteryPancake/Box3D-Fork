@@ -293,6 +293,7 @@ b3BodyId b3CreateBody( b3WorldId worldId, const b3BodyDef* def )
 	body->contactCount = 0;
 	body->headJointKey = B3_NULL_INDEX;
 	body->jointCount = 0;
+	body->sweepGroup = 0;
 	body->islandId = B3_NULL_INDEX;
 	body->islandIndex = B3_NULL_INDEX;
 	body->bodyMoveIndex = B3_NULL_INDEX;
@@ -2462,6 +2463,27 @@ void b3Body_EnablePreCollide( b3BodyId bodyId, bool flag )
 	body->flags = ( body->flags & ~b3_preCollide ) | newFlag;
 	b3SyncBodyFlags( world, body );
 	world->preCollideStale = true;
+}
+
+void b3Body_SetSweepGroup( b3BodyId bodyId, int group )
+{
+	b3World* world = b3GetUnlockedWorld( bodyId.world0 );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	B3_REC( world, BodySetSweepGroup, bodyId, group );
+
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+	body->sweepGroup = group;
+}
+
+int b3Body_GetSweepGroup( b3BodyId bodyId )
+{
+	b3World* world = b3GetWorld( bodyId.world0 );
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+	return body->sweepGroup;
 }
 
 bool b3Body_IsPreCollideEnabled( b3BodyId bodyId )

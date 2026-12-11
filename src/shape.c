@@ -16,6 +16,8 @@
 
 #include "box3d/box3d.h"
 
+#include <string.h>
+
 static b3Shape* b3GetShape( b3World* world, b3ShapeId shapeId )
 {
 	int id = shapeId.index1 - 1;
@@ -479,7 +481,8 @@ b3ShapeId b3CreateBakedCompoundShape( b3BodyId bodyId, b3ShapeDef* def, const b3
 }
 
 // Destroy a shape on a body. This doesn't need to be called when destroying a body.
-static void b3DestroyShapeInternal( b3World* world, b3Shape* shape, b3Body* body, bool wakeBodies )
+// Takes a shape off its body and out of the broad-phase. Its contacts go next, then b3FreeShape.
+static void b3DetachShape( b3World* world, b3Shape* shape, b3Body* body )
 {
 	int shapeId = shape->id;
 
@@ -511,22 +514,12 @@ static void b3DestroyShapeInternal( b3World* world, b3Shape* shape, b3Body* body
 
 	// Remove from broad-phase.
 	b3DestroyShapeProxy( shape, &world->broadPhase );
+}
 
-	// Destroy any contacts associated with the shape.
-	int contactKey = body->headContactKey;
-	while ( contactKey != B3_NULL_INDEX )
-	{
-		int contactId = contactKey >> 1;
-		int edgeIndex = contactKey & 1;
-
-		b3Contact* contact = b3Array_Get( world->contacts, contactId );
-		contactKey = contact->edges[edgeIndex].nextKey;
-
-		if ( contact->shapeIdA == shapeId || contact->shapeIdB == shapeId )
-		{
-			b3DestroyContact( world, contact, wakeBodies );
-		}
-	}
+// The rest of a detached shape, once its contacts are gone.
+static void b3FreeShape( b3World* world, b3Shape* shape )
+{
+	int shapeId = shape->id;
 
 	if ( shape->sensorIndex != B3_NULL_INDEX )
 	{
@@ -577,6 +570,30 @@ static void b3DestroyShapeInternal( b3World* world, b3Shape* shape, b3Body* body
 	b3ValidateSolverSets( world );
 }
 
+static void b3DestroyShapeInternal( b3World* world, b3Shape* shape, b3Body* body, bool wakeBodies )
+{
+	int shapeId = shape->id;
+	b3DetachShape( world, shape, body );
+
+	// Destroy any contacts associated with the shape.
+	int contactKey = body->headContactKey;
+	while ( contactKey != B3_NULL_INDEX )
+	{
+		int contactId = contactKey >> 1;
+		int edgeIndex = contactKey & 1;
+
+		b3Contact* contact = b3Array_Get( world->contacts, contactId );
+		contactKey = contact->edges[edgeIndex].nextKey;
+
+		if ( contact->shapeIdA == shapeId || contact->shapeIdB == shapeId )
+		{
+			b3DestroyContact( world, contact, wakeBodies );
+		}
+	}
+
+	b3FreeShape( world, shape );
+}
+
 void b3DestroyShape( b3ShapeId shapeId, bool updateBodyMass )
 {
 	b3World* world = b3GetUnlockedWorld( shapeId.world0 );
@@ -596,6 +613,106 @@ void b3DestroyShape( b3ShapeId shapeId, bool updateBodyMass )
 
 	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
 	b3DestroyShapeInternal( world, shape, body, wakeBodies );
+
+	if ( updateBodyMass == true )
+	{
+		b3UpdateBodyMassData( world, body );
+	}
+
+	world->locked = false;
+}
+
+void b3DestroyShapes( const b3ShapeId* shapeIds, int shapeCount, bool updateBodyMass )
+{
+	if ( shapeCount <= 0 )
+	{
+		return;
+	}
+
+	b3World* world = b3GetUnlockedWorld( shapeIds[0].world0 );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	world->locked = true;
+
+	// Each shape id's place in the list, -1 for a shape that stays
+	int shapeCapacity = world->shapes.count;
+	int* places = b3Alloc( shapeCapacity * sizeof( int ) );
+	memset( places, 0xff, shapeCapacity * sizeof( int ) );
+
+	int bodyId = b3GetShape( world, shapeIds[0] )->bodyId;
+	for ( int i = 0; i < shapeCount; ++i )
+	{
+		b3Shape* shape = b3GetShape( world, shapeIds[i] );
+		B3_ASSERT( shape->bodyId == bodyId );
+		B3_ASSERT( places[shape->id] == -1 );
+		places[shape->id] = i;
+	}
+
+	b3Body* body = b3Array_Get( world->bodies, bodyId );
+
+	// The contacts that go, found in one walk of the body's list, then grouped by shape. Each group keeps the order of
+	// the list, so contacts are destroyed in the order one b3DestroyShape after another destroys them.
+	int contactCapacity = body->contactCount + 1;
+	int* found = b3Alloc( 2 * contactCapacity * sizeof( int ) ); // place and contact id
+	int* starts = b3Alloc( ( shapeCount + 1 ) * sizeof( int ) );
+	int* ordered = b3Alloc( contactCapacity * sizeof( int ) );
+	memset( starts, 0, ( shapeCount + 1 ) * sizeof( int ) );
+
+	int foundCount = 0;
+	int contactKey = body->headContactKey;
+	while ( contactKey != B3_NULL_INDEX )
+	{
+		int contactId = contactKey >> 1;
+		int edgeIndex = contactKey & 1;
+
+		b3Contact* contact = b3Array_Get( world->contacts, contactId );
+		contactKey = contact->edges[edgeIndex].nextKey;
+
+		int place = places[contact->shapeIdA] >= 0 ? places[contact->shapeIdA] : places[contact->shapeIdB];
+		if ( place >= 0 )
+		{
+			found[2 * foundCount] = place;
+			found[2 * foundCount + 1] = contactId;
+			foundCount += 1;
+			starts[place + 1] += 1;
+		}
+	}
+
+	for ( int i = 0; i < shapeCount; ++i )
+	{
+		starts[i + 1] += starts[i];
+	}
+
+	// Filling a group moves its start to its end
+	for ( int i = 0; i < foundCount; ++i )
+	{
+		ordered[starts[found[2 * i]]++] = found[2 * i + 1];
+	}
+
+	// need to wake bodies because this might be a static body
+	bool wakeBodies = true;
+
+	int next = 0;
+	for ( int i = 0; i < shapeCount; ++i )
+	{
+		B3_REC( world, DestroyShape, shapeIds[i], updateBodyMass && i == shapeCount - 1 );
+
+		b3Shape* shape = b3GetShape( world, shapeIds[i] );
+		b3DetachShape( world, shape, body );
+		for ( ; next < starts[i]; ++next )
+		{
+			b3DestroyContact( world, b3Array_Get( world->contacts, ordered[next] ), wakeBodies );
+		}
+		b3FreeShape( world, shape );
+	}
+
+	b3Free( ordered, contactCapacity * sizeof( int ) );
+	b3Free( starts, ( shapeCount + 1 ) * sizeof( int ) );
+	b3Free( found, 2 * contactCapacity * sizeof( int ) );
+	b3Free( places, shapeCapacity * sizeof( int ) );
 
 	if ( updateBodyMass == true )
 	{

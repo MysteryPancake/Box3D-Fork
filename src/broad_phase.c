@@ -183,7 +183,7 @@ static inline void b3PrefetchHash( b3HashSet* set, uint32_t hash )
 
 // The shape pair gauntlet. Everything here is a property of the pair, not of a compound child,
 // so a compound runs it once for the whole pair.
-static bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB )
+bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB )
 {
 	b3Shape* shapeA = b3Array_Get( world->shapes, shapeIdA );
 	b3Shape* shapeB = b3Array_Get( world->shapes, shapeIdB );
@@ -739,20 +739,9 @@ void b3StageSelfPairs( b3World* world )
 						world );
 }
 
-void b3EndPairs( b3World* world )
+void b3CreatePairContacts( b3World* world )
 {
-	b3BroadPhase* bp = &world->broadPhase;
 	b3Stack* alloc = &world->stack;
-
-	b3StackFree( alloc, bp->crossContext );
-	bp->crossContext = NULL;
-
-	b3DynamicTree_ClearMoved( bp->trees + b3_staticBody );
-
-	b3TracyCZoneNC( create_contacts, "Create Contacts", b3_colorCoral, true );
-
-	// Update stale trees.
-	b3StageDeferredTask( world->stepContext, b3_taskTreeRebuild, &b3UpdateTreesTask, world );
 
 	// Pairs arrive in deterministic order but scrambled relative to body and shape order.
 	// Sorting them here improves solver performance and makes contact order independent of
@@ -819,6 +808,24 @@ void b3EndPairs( b3World* world )
 	}
 
 	b3StackFree( alloc, pairKeys );
+}
+
+void b3EndPairs( b3World* world )
+{
+	b3BroadPhase* bp = &world->broadPhase;
+	b3Stack* alloc = &world->stack;
+
+	b3StackFree( alloc, bp->crossContext );
+	bp->crossContext = NULL;
+
+	b3DynamicTree_ClearMoved( bp->trees + b3_staticBody );
+
+	b3TracyCZoneNC( create_contacts, "Create Contacts", b3_colorCoral, true );
+
+	// Update stale trees.
+	b3StageDeferredTask( world->stepContext, b3_taskTreeRebuild, &b3UpdateTreesTask, world );
+
+	b3CreatePairContacts( world );
 
 	b3StackFree( alloc, bp->movedSiblings );
 	bp->movedSiblings = NULL;

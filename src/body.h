@@ -84,6 +84,9 @@ typedef struct b3Body
 	int headJointKey;
 	int jointCount;
 
+	// b3Body_SetSweepGroup: the sweep of b3World_Collide pairs no two bodies with the same non-zero one
+	int sweepGroup;
+
 	// All enabled dynamic and kinematic bodies are in an island.
 	int islandId;
 

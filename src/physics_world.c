@@ -861,8 +861,10 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 		int shapeIdA = contact->shapeIdA;
 		int shapeIdB = contact->shapeIdB;
 
-		// Do proxies still overlap?
-		bool overlap = b3OverlapV( fatAABBs + shapeIdA, fatAABBs + shapeIdB );
+		// Do proxies still overlap? A swept pair's do not: b3World_Collide keeps it for the application to read, and the
+		// step destroys it.
+		bool keepApart = stepContext->collideOnly && sweepTime > 0.0f;
+		bool overlap = keepApart || b3OverlapV( fatAABBs + shapeIdA, fatAABBs + shapeIdB );
 		if ( overlap == false )
 		{
 			// This contact will be destroyed
@@ -1186,6 +1188,561 @@ static int b3GatherPreCollideContacts( b3World* world, int* contactIndices )
 	}
 
 	return count;
+}
+
+// b3World_EnablePreCollideSweep: pair finding makes a pair once its fat AABBs overlap, so b3World_Collide looks for the
+// others that touch within its time step as their bodies move, one of them marked: it searches from the marked shapes.
+// A pair of moving bodies closes by more than the speculative distance only if one of the two moves more than half of
+// it away from any one shared motion (is fast: b3ChooseSweepDrift). The fast shapes go in a temporary tree by their
+// bounds over the time step, which every marked shape searches. A fast marked shape also searches a temporary tree of
+// the slow unmarked shapes that are not static. A marked shape that moves more than the whole distance, fast or not,
+// searches the static tree.
+//
+// A body's shapes never pair, nor do the bodies of one sweep group (b3Body_SetSweepGroup), and there may be thousands of
+// either, all next to each other: in the temporary trees each group, and each other marked body with several shapes, has
+// a category bit of its own, which its searches leave out. Everything else, and those past the last free bit, share one.
+#define B3_SWEEP_SHARED_BIT ( 1ull << 63 )
+#define B3_SWEEP_GROUP_CAPACITY 63
+
+typedef struct b3SweepPairs
+{
+	// How far each awake body moves over the time step, by awake index
+	b3Vec3* moves;
+	// The shared motion that fast is measured from
+	b3Vec3 drift;
+	int* markedShapes;
+	// The category mask of each marked shape's search of the fast tree
+	uint64_t* markedMasks;
+	int markedCount;
+	// The category bits given out, and the sweep groups that have one
+	uint64_t nextBit;
+	int groups[B3_SWEEP_GROUP_CAPACITY];
+	uint64_t groupBits[B3_SWEEP_GROUP_CAPACITY];
+	int groupCount;
+	// The fast shapes' bounds over the time step
+	b3DynamicTree fastTree;
+	// The slow, unmarked, non-static shapes' bounds
+	b3DynamicTree slowTree;
+} b3SweepPairs;
+
+// The search from one marked shape
+typedef struct b3SweepQuery
+{
+	b3World* world;
+	const b3SweepPairs* sweep;
+	b3Array( uint64_t ) * pairKeys;
+	int shapeId;
+	bool fast;
+	// The compound pair whose children are being queried
+	int compoundShapeId;
+	int convexShapeId;
+} b3SweepQuery;
+
+static b3Vec3 b3SweepMove( const b3SweepPairs* sweep, const b3Body* body )
+{
+	return body->setIndex == b3_awakeSet ? sweep->moves[body->localIndex] : b3Vec3_zero;
+}
+
+static bool b3IsSweepFast( const b3SweepPairs* sweep, b3Vec3 move )
+{
+	float slowest = 0.5f * B3_SPECULATIVE_DISTANCE;
+	return b3DistanceSquared( move, sweep->drift ) > slowest * slowest;
+}
+
+// A static shape and a body moving by move can close by more than the speculative distance
+static bool b3CanSweepIntoStatic( b3Vec3 move )
+{
+	return b3LengthSquared( move ) > B3_SPECULATIVE_DISTANCE * B3_SPECULATIVE_DISTANCE;
+}
+
+// Half a step of gravity, shortened to under half the speculative distance, leaves neither a resting body, which gravity
+// alone would move the whole of it, nor a static or sleeping one fast. Where bodies move together, as the pieces of a
+// falling object do, their mean motion leaves far fewer of them fast. It is taken only while it does, and while every
+// body that is not moving is out of the account: a static one is searched for apart (b3CanSweepIntoStatic), but not a
+// sleeping one, nor one the marked bodies' static shapes need found.
+static b3Vec3 b3ChooseSweepDrift( b3World* world, b3SweepPairs* sweep, int moveCount, float timeStep )
+{
+	b3Vec3 halfFall = b3MulSV( 0.5f * timeStep * timeStep, world->gravity );
+	float longest = 0.49f * B3_SPECULATIVE_DISTANCE;
+	float length = b3Length( halfFall );
+	b3Vec3 rest = length > longest ? b3MulSV( longest / length, halfFall ) : halfFall;
+
+	for ( int i = 0; i < world->sleepingSets.count; ++i )
+	{
+		if ( world->sleepingSets.data[i].bodySims.count > 0 )
+		{
+			return rest;
+		}
+	}
+
+	for ( int i = 0; i < world->preCollideBodies.count; ++i )
+	{
+		if ( world->bodies.data[world->preCollideBodies.data[i]].type == b3_staticBody )
+		{
+			return rest;
+		}
+	}
+
+	b3Vec3 sum = b3Vec3_zero;
+	for ( int i = 0; i < moveCount; ++i )
+	{
+		sum = b3Add( sum, sweep->moves[i] );
+	}
+	b3Vec3 mean = b3MulSV( 1.0f / (float)moveCount, sum );
+
+	int restFast = 0;
+	int meanFast = 0;
+	for ( int i = 0; i < moveCount; ++i )
+	{
+		sweep->drift = rest;
+		restFast += b3IsSweepFast( sweep, sweep->moves[i] ) ? 1 : 0;
+		sweep->drift = mean;
+		meanFast += b3IsSweepFast( sweep, sweep->moves[i] ) ? 1 : 0;
+	}
+
+	return meanFast < restFast ? mean : rest;
+}
+
+// The next category bit, or the shared one when they have run out
+static uint64_t b3TakeSweepBit( b3SweepPairs* sweep )
+{
+	uint64_t bit = sweep->nextBit;
+	if ( bit != B3_SWEEP_SHARED_BIT )
+	{
+		sweep->nextBit <<= 1;
+	}
+	return bit;
+}
+
+// A sweep group's category bit. A group without one is given one if add is set.
+static uint64_t b3SweepGroupBit( b3SweepPairs* sweep, int group, bool add )
+{
+	for ( int i = 0; i < sweep->groupCount; ++i )
+	{
+		if ( sweep->groups[i] == group )
+		{
+			return sweep->groupBits[i];
+		}
+	}
+
+	uint64_t bit = add ? b3TakeSweepBit( sweep ) : B3_SWEEP_SHARED_BIT;
+	if ( bit != B3_SWEEP_SHARED_BIT )
+	{
+		sweep->groups[sweep->groupCount] = group;
+		sweep->groupBits[sweep->groupCount] = bit;
+		sweep->groupCount += 1;
+	}
+	return bit;
+}
+
+// The sweep group most marked bodies are in, if one has more than half of them (Boyer-Moore), else any or zero
+static int b3MainSweepGroup( const b3World* world )
+{
+	int group = 0;
+	int lead = 0;
+	for ( int i = 0; i < world->preCollideBodies.count; ++i )
+	{
+		int other = world->bodies.data[world->preCollideBodies.data[i]].sweepGroup;
+		if ( lead == 0 )
+		{
+			group = other;
+			lead = 1;
+		}
+		else
+		{
+			lead += other == group ? 1 : -1;
+		}
+	}
+	return group;
+}
+
+static b3AABB b3SweptBounds( b3AABB aabb, b3Vec3 move )
+{
+	b3AABB moved = { b3Add( aabb.lowerBound, move ), b3Add( aabb.upperBound, move ) };
+	return b3AABB_Union( aabb, moved );
+}
+
+// Narrows [*first, *last] to the times t at which t * d is in [lower, upper]. False if none is left.
+static bool b3ClipSweepTimes( float lower, float upper, float d, float* first, float* last )
+{
+	if ( d == 0.0f )
+	{
+		return lower <= 0.0f && 0.0f <= upper;
+	}
+
+	float t1 = lower / d;
+	float t2 = upper / d;
+	*first = b3MaxFloat( *first, b3MinFloat( t1, t2 ) );
+	*last = b3MinFloat( *last, b3MaxFloat( t1, t2 ) );
+	return *first <= *last;
+}
+
+// Does b, moving by d relative to a, come within the speculative distance of it?
+static bool b3SweptOverlap( b3AABB a, b3AABB b, b3Vec3 d )
+{
+	b3AABB box = b3AABB_Inflate( a, B3_SPECULATIVE_DISTANCE );
+	b3Vec3 lower = b3Sub( box.lowerBound, b.upperBound );
+	b3Vec3 upper = b3Sub( box.upperBound, b.lowerBound );
+	float first = 0.0f;
+	float last = 1.0f;
+	return b3ClipSweepTimes( lower.x, upper.x, d.x, &first, &last ) &&
+		   b3ClipSweepTimes( lower.y, upper.y, d.y, &first, &last ) &&
+		   b3ClipSweepTimes( lower.z, upper.z, d.z, &first, &last );
+}
+
+// Records the pair if its contact would be a swept one (b3SweepContactShift). childIndex is the compound's child when
+// one of the two is a compound, else zero.
+static void b3TestSweepPair( b3SweepQuery* query, int shapeId1, int shapeId2, int childIndex )
+{
+	b3World* world = query->world;
+	int lowId = b3MinInt( shapeId1, shapeId2 );
+	int highId = b3MaxInt( shapeId1, shapeId2 );
+	b3Shape* shapeA = world->shapes.data + lowId;
+	b3Shape* shapeB = world->shapes.data + highId;
+
+	// A mesh, height field or compound is A, as in the contact.
+	if ( shapeB->type != b3_sphereShape && shapeB->type != b3_capsuleShape && shapeB->type != b3_hullShape )
+	{
+		b3Shape* swap = shapeA;
+		shapeA = shapeB;
+		shapeB = swap;
+	}
+
+	uint64_t key = b3ShapePairKey( lowId, highId, childIndex );
+	if ( b3ContainsKey( &world->broadPhase.pairSet, key ) )
+	{
+		return;
+	}
+
+	b3Body* bodyA = world->bodies.data + shapeA->bodyId;
+	b3Body* bodyB = world->bodies.data + shapeB->bodyId;
+	const b3BodyState* awakeStates = b3GetSolverSet( world, b3_awakeSet )->bodyStates.data;
+	int encodedA = bodyA->setIndex == b3_awakeSet ? bodyA->localIndex : B3_NULL_INDEX;
+	int encodedB = bodyB->setIndex == b3_awakeSet ? bodyB->localIndex : B3_NULL_INDEX;
+	b3Vec3 shift, motion;
+	if ( b3SweepContactShift( world, awakeStates, shapeA, b3GetBodySim( world, bodyA ), encodedA, shapeB,
+							  b3GetBodySim( world, bodyB ), encodedB, childIndex, world->preCollideTime, &shift,
+							  &motion ) &&
+		 b3ShouldCreatePair( world, lowId, highId ) )
+	{
+		b3Array_Push( *query->pairKeys, key );
+	}
+}
+
+static bool b3SweepChildCallback( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+	b3SweepQuery* query = (b3SweepQuery*)context;
+	b3TestSweepPair( query, query->compoundShapeId, query->convexShapeId, (int)userData );
+	return true;
+}
+
+// The searching shape and another that a tree query found: the cheap tests, then the sweep itself
+static void b3ConsiderSweepPair( b3SweepQuery* query, int otherShapeId )
+{
+	b3World* world = query->world;
+	const b3Shape* shape = world->shapes.data + query->shapeId;
+	const b3Shape* other = world->shapes.data + otherShapeId;
+	const b3Body* body = world->bodies.data + shape->bodyId;
+	const b3Body* otherBody = world->bodies.data + other->bodyId;
+	if ( body->sweepGroup != 0 && body->sweepGroup == otherBody->sweepGroup )
+	{
+		return;
+	}
+
+	b3Vec3 move = b3SweepMove( query->sweep, body );
+	b3Vec3 otherMove = b3SweepMove( query->sweep, otherBody );
+
+	if ( shape->type == b3_compoundShape || other->type == b3_compoundShape )
+	{
+		bool isCompound = shape->type == b3_compoundShape;
+		const b3Shape* compound = isCompound ? shape : other;
+		const b3Shape* convex = isCompound ? other : shape;
+		b3AABB bounds = b3SweptBounds( convex->aabb, isCompound ? otherMove : move );
+		b3Transform transform = b3ToRelativeTransform( b3GetBodyTransform( world, compound->bodyId ), b3Pos_zero );
+		bounds = b3AABB_Transform( b3InvertTransform( transform ), b3AABB_Inflate( bounds, B3_SPECULATIVE_DISTANCE ) );
+		b3TreeView view = b3GetCompoundTreeView( compound->compound );
+		query->compoundShapeId = compound->id;
+		query->convexShapeId = convex->id;
+		b3TreeView_Query( &view, bounds, B3_DEFAULT_MASK_BITS, false, b3SweepChildCallback, query );
+		return;
+	}
+
+	// Pair finding made the pairs whose fat AABBs overlap
+	if ( b3AABB_Overlaps( world->fatAABBs.data[query->shapeId], world->fatAABBs.data[otherShapeId] ) == false &&
+		 b3SweptOverlap( shape->aabb, other->aabb, b3Sub( otherMove, move ) ) )
+	{
+		b3TestSweepPair( query, query->shapeId, otherShapeId, 0 );
+	}
+}
+
+// For the static tree and the tree of slow shapes
+static bool b3SweepSlowCallback( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+	b3SweepQuery* query = (b3SweepQuery*)context;
+	b3World* world = query->world;
+	int otherShapeId = (int)userData;
+	const b3Shape* other = world->shapes.data + otherShapeId;
+
+	// A slow marked one finds this shape in the tree of fast shapes.
+	if ( ( world->bodies.data[other->bodyId].flags & b3_preCollide ) == 0 )
+	{
+		b3ConsiderSweepPair( query, otherShapeId );
+	}
+
+	return true;
+}
+
+// For the tree of fast shapes
+static bool b3SweepFastCallback( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+	b3SweepQuery* query = (b3SweepQuery*)context;
+	b3World* world = query->world;
+	int otherShapeId = (int)userData;
+	const b3Shape* other = world->shapes.data + otherShapeId;
+
+	// Two fast marked shapes find each other: the pair is taken once.
+	if ( other->bodyId == world->shapes.data[query->shapeId].bodyId ||
+		 ( query->fast && otherShapeId < query->shapeId &&
+		   ( world->bodies.data[other->bodyId].flags & b3_preCollide ) ) )
+	{
+		return true;
+	}
+
+	b3ConsiderSweepPair( query, otherShapeId );
+	return true;
+}
+
+// Stops at the first static shape that is not a marked body's.
+static bool b3SweepAnyStaticCallback( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+	b3SweepQuery* query = (b3SweepQuery*)context;
+	const b3Shape* shape = query->world->shapes.data + (int)userData;
+	if ( query->world->bodies.data[shape->bodyId].flags & b3_preCollide )
+	{
+		return true;
+	}
+
+	query->shapeId = shape->id;
+	return false;
+}
+
+static void b3SweepPairsTask( int startIndex, int endIndex, int workerIndex, void* context )
+{
+	b3World* world = (b3World*)context;
+	const b3SweepPairs* sweep = world->stepContext->sweepPairs;
+	for ( int i = startIndex; i < endIndex; ++i )
+	{
+		int shapeId = sweep->markedShapes[i];
+		const b3Shape* shape = world->shapes.data + shapeId;
+		b3Vec3 move = b3SweepMove( sweep, world->bodies.data + shape->bodyId );
+		b3AABB bounds = b3AABB_Inflate( b3SweptBounds( shape->aabb, move ), B3_SPECULATIVE_DISTANCE );
+
+		b3SweepQuery query = {
+			.world = world,
+			.sweep = sweep,
+			.pairKeys = &world->taskContexts.data[workerIndex].pairKeys,
+			.shapeId = shapeId,
+			.fast = b3IsSweepFast( sweep, move ),
+		};
+
+		if ( b3CanSweepIntoStatic( move ) )
+		{
+			b3DynamicTree_Query( world->broadPhase.trees + b3_staticBody, bounds, B3_DEFAULT_MASK_BITS, false,
+								 b3SweepSlowCallback, &query );
+		}
+		if ( query.fast )
+		{
+			b3DynamicTree_Query( &sweep->slowTree, bounds, sweep->markedMasks[i], false, b3SweepSlowCallback, &query );
+		}
+		b3DynamicTree_Query( &sweep->fastTree, bounds, sweep->markedMasks[i], false, b3SweepFastCallback, &query );
+	}
+}
+
+// Stages the search of b3World_Collide for the pairs about to meet. b3EndSweepPairs makes their contacts.
+static void b3BeginSweepPairs( b3StepContext* context )
+{
+	b3World* world = context->world;
+	float timeStep = world->preCollideTime;
+	if ( context->collideOnly == false || world->preCollideSweep == false || ( timeStep > 0.0f ) == false )
+	{
+		return;
+	}
+
+	b3RefreshPreCollideBodies( world );
+	const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
+	int moveCount = awakeSet->bodySims.count;
+	int shapeCount = world->shapes.count;
+	if ( world->preCollideBodies.count == 0 || moveCount == 0 || shapeCount == 0 )
+	{
+		return;
+	}
+
+	b3Stack* alloc = &world->stack;
+	b3SweepPairs* sweep = (b3SweepPairs*)b3StackAlloc( alloc, sizeof( b3SweepPairs ), "sweep pairs" );
+	sweep->moves = (b3Vec3*)b3StackAlloc( alloc, moveCount * sizeof( b3Vec3 ), "sweep moves" );
+	sweep->markedShapes = (int*)b3StackAlloc( alloc, shapeCount * sizeof( int ), "sweep marked shapes" );
+	sweep->markedMasks = (uint64_t*)b3StackAlloc( alloc, shapeCount * sizeof( uint64_t ), "sweep marked masks" );
+	sweep->markedCount = 0;
+	// Small, as most frames put little or nothing in them
+	sweep->fastTree = b3DynamicTree_Create( 16 );
+	sweep->slowTree = b3DynamicTree_Create( 16 );
+
+	for ( int i = 0; i < moveCount; ++i )
+	{
+		const b3BodySim* sim = awakeSet->bodySims.data + i;
+		b3Vec3 velocity = b3SweepVelocity( world, awakeSet->bodyStates.data, sim, i, timeStep );
+		sweep->moves[i] = b3MulSV( timeStep, velocity );
+	}
+	sweep->drift = b3ChooseSweepDrift( world, sweep, moveCount, timeStep );
+
+	b3PendingLeaves fastLeaves = { 0 };
+	b3PendingLeaves slowLeaves = { 0 };
+	int fastCount = 0;
+	bool markedFast = false;
+	bool markedMoving = false;
+	// The marked bodies with shapes, and the reach of all those shapes over the time step
+	int markedBodies = 0;
+	b3AABB reach = { 0 };
+	sweep->nextBit = 1;
+	sweep->groupCount = 0;
+	// The largest group is where a bit saves the most, so it gets one before the others can run out.
+	int mainGroup = b3MainSweepGroup( world );
+	if ( mainGroup != 0 )
+	{
+		b3SweepGroupBit( sweep, mainGroup, true );
+	}
+	for ( int i = 0; i < world->preCollideBodies.count; ++i )
+	{
+		const b3Body* body = world->bodies.data + world->preCollideBodies.data[i];
+		uint64_t bit = B3_SWEEP_SHARED_BIT;
+		if ( body->sweepGroup != 0 )
+		{
+			bit = b3SweepGroupBit( sweep, body->sweepGroup, true );
+		}
+		else if ( body->shapeCount > 1 )
+		{
+			bit = b3TakeSweepBit( sweep );
+		}
+		uint64_t mask = bit == B3_SWEEP_SHARED_BIT ? B3_DEFAULT_MASK_BITS : ~bit;
+
+		b3Vec3 move = b3SweepMove( sweep, body );
+		bool fast = b3IsSweepFast( sweep, move );
+		int before = sweep->markedCount;
+		int shapeId = body->headShapeId;
+		while ( shapeId != B3_NULL_INDEX )
+		{
+			const b3Shape* shape = world->shapes.data + shapeId;
+			if ( shape->proxyKey != B3_NULL_INDEX && shape->sensorIndex == B3_NULL_INDEX )
+			{
+				b3AABB swept = b3SweptBounds( shape->aabb, move );
+				reach = sweep->markedCount == 0 ? swept : b3AABB_Union( reach, swept );
+				sweep->markedShapes[sweep->markedCount] = shapeId;
+				sweep->markedMasks[sweep->markedCount] = mask;
+				sweep->markedCount += 1;
+				if ( fast )
+				{
+					b3DynamicTree_CreateDeferredProxy( &sweep->fastTree, b3SweptBounds( shape->aabb, move ), bit,
+													   (uint64_t)shapeId, false, &fastLeaves );
+					fastCount += 1;
+					markedFast = true;
+				}
+			}
+			shapeId = shape->nextShapeId;
+		}
+		if ( sweep->markedCount > before )
+		{
+			markedBodies += 1;
+			markedMoving = markedMoving || b3CanSweepIntoStatic( move );
+		}
+	}
+	int markedFastCount = fastCount;
+
+	// The unmarked shapes: the fast ones always, the slow ones only for a fast marked shape to find.
+	for ( int shapeId = 0; shapeId < shapeCount && sweep->markedCount > 0; ++shapeId )
+	{
+		const b3Shape* shape = world->shapes.data + shapeId;
+		if ( shape->id != shapeId || shape->proxyKey == B3_NULL_INDEX || shape->sensorIndex != B3_NULL_INDEX ||
+			 B3_PROXY_TYPE( shape->proxyKey ) == b3_staticBody )
+		{
+			continue;
+		}
+
+		const b3Body* body = world->bodies.data + shape->bodyId;
+		if ( body->flags & b3_preCollide )
+		{
+			continue;
+		}
+
+		b3Vec3 move = b3SweepMove( sweep, body );
+		bool fast = b3IsSweepFast( sweep, move );
+		uint64_t bit = body->sweepGroup != 0 ? b3SweepGroupBit( sweep, body->sweepGroup, false ) : B3_SWEEP_SHARED_BIT;
+		if ( fast )
+		{
+			b3DynamicTree_CreateDeferredProxy( &sweep->fastTree, b3SweptBounds( shape->aabb, move ), bit,
+											   (uint64_t)shapeId, false, &fastLeaves );
+			fastCount += 1;
+		}
+		else if ( markedFast )
+		{
+			b3DynamicTree_CreateDeferredProxy( &sweep->slowTree, b3SweptBounds( shape->aabb, move ), bit,
+											   (uint64_t)shapeId, false, &slowLeaves );
+		}
+	}
+	// A lone marked body with no other shapes but static ones has no partner among its own: nothing needs the fast
+	// tree, and with no static shape within reach there is nothing to find.
+	if ( markedBodies == 1 && fastCount == markedFastCount && slowLeaves.count == 0 && fastCount > 0 )
+	{
+		fastLeaves.count = 0;
+		b3SweepQuery query = { .world = world, .shapeId = B3_NULL_INDEX };
+		b3DynamicTree_Query( world->broadPhase.trees + b3_staticBody, b3AABB_Inflate( reach, B3_SPECULATIVE_DISTANCE ),
+							 B3_DEFAULT_MASK_BITS, false, b3SweepAnyStaticCallback, &query );
+		if ( query.shapeId == B3_NULL_INDEX )
+		{
+			fastCount = 0;
+			markedMoving = false;
+		}
+	}
+	b3DynamicTree_InsertPending( &sweep->fastTree, &fastLeaves );
+	b3DynamicTree_InsertPending( &sweep->slowTree, &slowLeaves );
+
+	// With nothing fast and no marked body moving there is no pair to find.
+	if ( fastCount == 0 && markedMoving == false )
+	{
+		sweep->markedCount = 0;
+	}
+
+	for ( int i = 0; i < world->workerCount; ++i )
+	{
+		b3Array_Clear( world->taskContexts.data[i].pairKeys );
+	}
+
+	context->sweepPairs = sweep;
+	b3StageParallelFor( world, b3_taskPairs, b3SweepPairsTask, sweep->markedCount, 16, world );
+}
+
+static void b3EndSweepPairs( b3StepContext* context )
+{
+	b3SweepPairs* sweep = context->sweepPairs;
+	if ( sweep == NULL )
+	{
+		return;
+	}
+
+	b3World* world = context->world;
+	b3CreatePairContacts( world );
+
+	b3DynamicTree_Destroy( &sweep->fastTree );
+	b3DynamicTree_Destroy( &sweep->slowTree );
+	b3Stack* alloc = &world->stack;
+	b3StackFree( alloc, sweep->markedMasks );
+	b3StackFree( alloc, sweep->markedShapes );
+	b3StackFree( alloc, sweep->moves );
+	b3StackFree( alloc, sweep );
+	context->sweepPairs = NULL;
 }
 
 // Narrow-phase collision
@@ -1617,6 +2174,13 @@ static b3TaskBatch b3AdvanceStep( b3World* world )
 				{
 					b3EndPairs( world );
 				}
+
+				context->phase = b3_stepSweepPairs;
+				b3BeginSweepPairs( context );
+				break;
+
+			case b3_stepSweepPairs:
+				b3EndSweepPairs( context );
 				world->profile.pairs = b3GetMilliseconds( context->pairTicks );
 
 				context->phase = b3_stepCollide;
@@ -1913,6 +2477,7 @@ static void b3RunStep( b3World* world, b3WorldId worldId, float timeStep, int su
 		{
 			case b3_stepCrossPairs:
 			case b3_stepSelfPairs:
+			case b3_stepSweepPairs:
 			{
 				b3TracyCZoneNC( find_pairs, "Find Pairs", b3_colorMediumSlateBlue, true );
 				b3RunTaskBatch( &driver, batch );
@@ -1987,202 +2552,6 @@ void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
 	b3TracyCZoneEnd( world_step );
 }
 
-// How far the body at awakeIndex moves over timeStep, by its velocity and gravity, and how much its turn widens its
-// shapes' bounds.
-static void b3SweepReach( b3World* world, int awakeIndex, float timeStep, b3Vec3* d, float* grow )
-{
-	const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
-	const b3BodySim* sim = awakeSet->bodySims.data + awakeIndex;
-	const b3BodyState* states = awakeSet->bodyStates.data;
-	*d = b3MulSV( timeStep, b3SweepVelocity( world, states, sim, awakeIndex, timeStep ) );
-	*grow = timeStep * b3Length( states[awakeIndex].angularVelocity ) * b3Length( sim->maxExtent );
-}
-
-static b3AABB b3SweptBounds( b3AABB aabb, b3Vec3 d, float grow )
-{
-	b3AABB box = b3AABB_Inflate( aabb, grow );
-	b3AABB moved = { b3Add( box.lowerBound, d ), b3Add( box.upperBound, d ) };
-	return b3AABB_Union( box, moved );
-}
-
-// Fits a proxy to bounds: grown when it does not hold them, and shrunk back when an earlier sweep left it looser than
-// the step's finalize makes one (two margins). Changed in place and refit by the caller, as finalize does: moving each
-// proxy (remove and insert) costs a tree descent per shape, every frame a large glued body falls.
-static void b3FitFatBounds( b3World* world, const b3Shape* shape, b3AABB bounds )
-{
-	b3AABB* fatAABB = world->fatAABBs.data + shape->id;
-	if ( b3AABB_Contains( *fatAABB, bounds ) == false ||
-		 b3AABB_Contains( b3AABB_Inflate( bounds, 2.0f * shape->aabbMargin ), *fatAABB ) == false )
-	{
-		*fatAABB = b3AABB_Inflate( bounds, shape->aabbMargin );
-		b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *fatAABB );
-	}
-}
-
-// A shape's bounds over the sweep: a marked body's, or a moving unmarked one's, which reaches a marked one or not.
-typedef struct b3SweepBox
-{
-	b3AABB bounds;
-	int shapeId;
-	bool reaches;
-} b3SweepBox;
-
-// For a tree of marked boxes, queried with an unmarked one: the first hit settles it.
-static bool b3SweepReachCallback( int proxyId, uint64_t userData, void* context )
-{
-	B3_UNUSED( proxyId );
-	B3_UNUSED( userData );
-	*(bool*)context = true;
-	return false;
-}
-
-// For a tree of unmarked boxes, queried with a marked one: every one it overlaps reaches it.
-static bool b3SweepReachedCallback( int proxyId, uint64_t userData, void* context )
-{
-	B3_UNUSED( proxyId );
-	( (b3SweepBox*)context )[userData].reaches = true;
-	return true;
-}
-
-// Flags the movers whose bounds overlap a marked box. The tree is built from the smaller of the two sides and queried
-// with the other, so the cost follows the smaller side: a few loose bodies near a large marked one, or the reverse.
-static void b3FindSweepReaches( const b3SweepBox* marked, int markedCount, b3SweepBox* movers, int moverCount )
-{
-	if ( markedCount == 0 || moverCount == 0 )
-	{
-		return;
-	}
-
-	bool treeOfMovers = moverCount < markedCount;
-	const b3SweepBox* leaves = treeOfMovers ? movers : marked;
-	int leafCount = treeOfMovers ? moverCount : markedCount;
-
-	b3DynamicTree tree = b3DynamicTree_Create( leafCount );
-	b3PendingLeaves pending = { 0 };
-	for ( int i = 0; i < leafCount; ++i )
-	{
-		b3DynamicTree_CreateDeferredProxy( &tree, leaves[i].bounds, B3_DEFAULT_CATEGORY_BITS, (uint64_t)i, false, &pending );
-	}
-	b3DynamicTree_InsertPending( &tree, &pending );
-
-	if ( treeOfMovers )
-	{
-		for ( int i = 0; i < markedCount; ++i )
-		{
-			b3DynamicTree_Query( &tree, marked[i].bounds, B3_DEFAULT_MASK_BITS, false, b3SweepReachedCallback, movers );
-		}
-	}
-	else
-	{
-		for ( int i = 0; i < moverCount; ++i )
-		{
-			b3DynamicTree_Query( &tree, movers[i].bounds, B3_DEFAULT_MASK_BITS, false, b3SweepReachCallback, &movers[i].reaches );
-		}
-	}
-	b3DynamicTree_Destroy( &tree );
-}
-
-// b3World_EnablePreCollideSweep: grows the proxies that may meet a marked body within timeStep to hold their shapes'
-// bounds over it, so such a pair is found before it touches: those of the awake marked bodies, and of any other awake
-// body whose swept bounds reach a marked body's. The rest of the awake world is held to its shapes' own bounds, so
-// none of it keeps the extra pairs of an earlier sweep.
-static void b3SweepAwakeBounds( b3World* world, float timeStep )
-{
-	b3BroadPhase* broadPhase = &world->broadPhase;
-	const b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
-
-	// Room for every shape: the marked boxes fill it from the front, the moving unmarked ones from the back.
-	int capacity = world->shapes.count;
-	if ( capacity == 0 )
-	{
-		return;
-	}
-	b3SweepBox* boxes = (b3SweepBox*)b3Alloc( capacity * sizeof( b3SweepBox ) );
-	int markedCount = 0;
-	int moverCount = 0;
-
-	// The marked bodies' swept bounds, awake or not: a fast body may be about to hit a static one.
-	for ( int i = 0; i < world->preCollideBodies.count; ++i )
-	{
-		const b3Body* body = b3Array_Get( world->bodies, world->preCollideBodies.data[i] );
-		bool awake = body->setIndex == b3_awakeSet;
-		b3Vec3 d = b3Vec3_zero;
-		float grow = 0.0f;
-		if ( awake )
-		{
-			b3SweepReach( world, body->localIndex, timeStep, &d, &grow );
-		}
-
-		int shapeId = body->headShapeId;
-		while ( shapeId != B3_NULL_INDEX )
-		{
-			const b3Shape* shape = b3Array_Get( world->shapes, shapeId );
-			shapeId = shape->nextShapeId;
-			if ( shape->proxyKey == B3_NULL_INDEX )
-			{
-				continue;
-			}
-
-			b3AABB swept = b3SweptBounds( shape->aabb, d, grow );
-			boxes[markedCount++] = (b3SweepBox){ swept, shape->id, false };
-			if ( awake )
-			{
-				b3FitFatBounds( world, shape, swept );
-			}
-		}
-	}
-
-	// The other awake bodies: a still one is held to its own bounds at once, a moving one once it is known whether it
-	// reaches a marked box.
-	for ( int i = 0; i < awakeSet->bodySims.count; ++i )
-	{
-		const b3Body* body = b3Array_Get( world->bodies, awakeSet->bodySims.data[i].bodyId );
-		if ( body->flags & b3_preCollide )
-		{
-			continue;
-		}
-
-		b3Vec3 d;
-		float grow;
-		b3SweepReach( world, i, timeStep, &d, &grow );
-		bool moving = b3LengthSquared( d ) != 0.0f || grow != 0.0f;
-
-		int shapeId = body->headShapeId;
-		while ( shapeId != B3_NULL_INDEX )
-		{
-			const b3Shape* shape = b3Array_Get( world->shapes, shapeId );
-			shapeId = shape->nextShapeId;
-			if ( shape->proxyKey == B3_NULL_INDEX )
-			{
-				continue;
-			}
-
-			if ( moving )
-			{
-				++moverCount;
-				boxes[capacity - moverCount] = (b3SweepBox){ b3SweptBounds( shape->aabb, d, grow ), shape->id, false };
-			}
-			else
-			{
-				b3FitFatBounds( world, shape, shape->aabb );
-			}
-		}
-	}
-
-	b3SweepBox* movers = boxes + capacity - moverCount;
-	b3FindSweepReaches( boxes, markedCount, movers, moverCount );
-	for ( int i = 0; i < moverCount; ++i )
-	{
-		const b3Shape* shape = b3Array_Get( world->shapes, movers[i].shapeId );
-		b3FitFatBounds( world, shape, movers[i].reaches ? movers[i].bounds : shape->aabb );
-	}
-	b3Free( boxes, capacity * sizeof( b3SweepBox ) );
-
-	b3DynamicTree_Refit( broadPhase->trees + b3_kinematicBody );
-	b3DynamicTree_Refit( broadPhase->trees + b3_dynamicBody );
-	b3ValidateBroadPhase( broadPhase );
-}
-
 void b3World_Collide( b3WorldId worldId, float timeStep )
 {
 	b3World* world = b3GetUnlockedWorldFromId( worldId );
@@ -2196,11 +2565,6 @@ void b3World_Collide( b3WorldId worldId, float timeStep )
 	timeStep = b3IsValidFloat( timeStep ) && timeStep > 0.0f ? timeStep : 0.0f;
 	world->preCollideTime = timeStep;
 	b3RefreshPreCollideBodies( world );
-	if ( world->preCollideSweep && timeStep > 0.0f && world->preCollideBodies.count > 0 )
-	{
-		b3SweepAwakeBounds( world, timeStep );
-	}
-
 	b3RunStep( world, worldId, timeStep, 0, true );
 	b3TracyCZoneEnd( world_collide );
 }

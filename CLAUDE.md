@@ -5,6 +5,56 @@ where to look. Keep this file and the README's "Changes since upstream main" lis
 Add fork changes as new commits and take upstream changes with a merge: don't amend or force push.
 Describe how the code works now, not its history.
 
+## Wide weld joint solver (`src/weld_joint_wide.inl`)
+
+**Problem.** Joints were solved one at a time in scalar code. A scene with tens of thousands of weld joints (Glue,
+Hard) spent most of its step in joint warm start, solve and relax.
+
+**Kernel.** `weld_joint_wide.inl` is included by `wide4.c` and `wide8.c` after `contact_solver_wide.inl`, so it reuses
+that file's wide types and `b3GatherBodies` / `b3ScatterBodies`, and the W4 / W8 choice follows `world->simdWidth` like
+the contact solver (`B3_WIDE( name )` gives `nameW4` / `nameW8`). One joint per lane. `b3WeldLanes` holds one group of
+`B3_SIMD_WIDTH` joints as plain per-lane float arrays. `b3SolveWeldLanes` / `b3WarmStartWeldLanes` are
+`b3SolveWeldJoint` / `b3WarmStartWeldJoint` with the branches turned into lane masks: the quaternion polarity flip,
+`fixedRotation`, the spring terms (only joints with a spring use them when `useBias` is false), the
+angular spring error (`b3WeldSpringErrorW`, identity target) and the singular check in the point constraint
+(`b3SolvePointConstraintW`). Lanes past the end of a group have body index 0 (a static body), so their results are
+discarded. Not built when `B3_SIMD_NONE`; `b3GetWeldJointBatchWidth` and `b3GetWeldGroupByteCount` then return 0 and the
+scalar path runs.
+
+**Two ways to feed it.** Both need the joints of a group to share no dynamic body, which holds within one graph color.
+The overflow color stays scalar.
+- Batches (`b3SolveWeldJoints`, `b3WarmStartWeldJoints`): `b3WarmStartJointsTask` / `b3SolveJointsTask` in `solver.c`
+  collect the weld joints of a block, gather their lanes from `b3JointSim` on every call and write the impulses back.
+  Used for colors that mix joint types. A leftover of one joint goes scalar.
+- Groups (`b3PrepareWeldGroup`, `b3WarmStartWeldGroups`, `b3SolveWeldGroups`, `b3StoreWeldGroups`): used for a color whose
+  joints are all welds (checked in the solver setup). Joint `i` of the color is lane `i % width` of group `i / width`.
+  Each group is prepared straight into the color's `weldConstraints` array in the prepare stage
+  (`b3PrepareJointsTask` calls `b3PrepareWeldGroup_Wide`), the substeps read only that array, and the stage `b3_stageStoreWeldImpulses` writes the impulses back to the joint
+  sims at the end (the next step, `b3GetJointReaction` and the feedback read them there). Memory is one stack
+  allocation (`weld constraints`) holding the groups and the store stage's blocks. The color's graph blocks become
+  `b3_graphWeldBlock` blocks counted in groups.
+  Force and torque thresholds are checked from the group solve (`b3CheckJointThresholds`, shared with the scalar path).
+
+**Why groups.** The wide maths alone gave about 3x on solve, but warm start was bound by memory traffic through the large
+`b3JointSim` structs. Groups cut the per-joint data from the union-sized sim to one contiguous array.
+
+**Wide prepare.** `b3GatherWeldPrepareLane` (`joint.c`, plain C) reads one joint and its two bodies into a
+`b3WeldPrepareLane`. `b3PrepareWeldGroup` (the `.inl`) writes those into the group's lane arrays and does the maths wide:
+the frame quaternions and anchors, the angular mass (inverse of the summed inverse inertia, zero and fixed rotation when
+singular) and the softness (`b3MakeSoftW`, a joint without its own spring uses the constraint softness). The joint sims
+are only read: their prepared fields (`frameA`, `angularMass`, `indexA`, ...) are not updated, and nothing reads them for
+a weld in a pure weld color. A prepare block prepares the groups whose first joint it holds, so a group that straddles
+two blocks is prepared once, by the earlier block. Lanes past the end of a color use body index 0.
+
+A lane whose bodies cannot rotate (`fixedRotation`) has its angular impulse cleared in the prepare, as the scalar
+`b3PrepareWeldJoint` does, so none lingers for warm starting.
+
+**Not done.** Other joint types (spherical, revolute, prismatic, motor, distance, wheel, parallel, pogo, mover) are
+scalar. Mixed colors use batches, which still gather, and their prepare is scalar.
+
+**Tests.** None in this repo. The Houdini repo's `tests/core_joints.cpp`, `core_glue.cpp` and `core_sidefx.cpp` run weld
+joints; compare their results with the scalar path.
+
 ## Joint pair set for pair creation (`src/broad_phase.c`, `src/body.c`, `src/joint.c`)
 
 **Problem.** `b3ShouldBodiesCollide` walked a body's joint list for every candidate shape pair. A pair rejected by a
@@ -191,6 +241,23 @@ surface area is summed in tree order, so it can differ from `b3CreateMesh`'s in 
 topology gives the same meshes as none, node bounds hold their triangles, and the refusals. The Houdini repo's
 `tests/core_mesh.cpp` rests a box on a rippling floor.
 
+## Destroying several shapes of a body (`src/shape.c`, `include/box3d/box3d.h`)
+
+**Problem.** `b3DestroyShape` finds the shape's contacts by walking the whole contact list of its body. Removing many
+shapes from a body with many contacts is the product of the two: 3000 shapes of a compound with 700,000 contacts took
+30 s.
+
+**API.** `b3DestroyShapes( shapeIds, shapeCount, updateBodyMass )` destroys shapes of one body, none listed twice.
+
+**How.** One walk of the body's contact list collects the contacts of the listed shapes and groups them by shape,
+keeping list order. Each shape is then detached (`b3DetachShape`), its contacts destroyed and the rest freed
+(`b3FreeShape`), the two halves `b3DestroyShapeInternal` is also made of. Contacts, shape ids and proxies are therefore
+freed in the order `b3DestroyShape` on each in turn frees them, so the world is the same bit for bit. It is recorded as
+one `DestroyShape` per shape, the body mass update on the last.
+
+**Tests.** `DestroyShapesTest` (`test/test_world.c`): half the shapes of a body with others against it, destroyed one by
+one in one world and together in another: the same contacts and transforms every step after, and the recording replays.
+
 ## Parallel joint torque cap (`src/parallel_joint.c`)
 
 **Problem.** The joint's two rows are `perpAxisX` / `perpAxisY`, the rates of the quaternion error, which are half length
@@ -236,17 +303,28 @@ so the graph colors, and with them the solve order, can differ in the last bits.
 `B3_SPECULATIVE_DISTANCE`, so a body that reaches a marked one within the step has no contact before it and sinks in.
 `b3World_EnablePreCollideSweep` (off by default; `world->preCollideSweep`, recorded and saved in the snapshot's world
 flags) changes that for contacts with a marked body:
-* Pairs: `b3World_Collide` first grows the fat AABBs that may meet a marked body to their shapes' bounds over `timeStep`
-  (`b3SweepAwakeBounds`: moved by the velocity plus the step's gravity, widened by the turn), so such a pair is made
-  before it touches. Those are the awake marked bodies' and any other awake body's whose swept bounds reach a marked
-  shape's (`b3FindSweepReaches`: a temporary tree of the smaller side, the moving unmarked shapes or the marked ones,
-  queried with the other, so a few loose bodies near a marked body of thousands of shapes cost a few leaves). Every
-  other awake shape is held to its own bounds: a fat AABB more than two margins looser than what it is fitted to (an
-  earlier sweep's) shrinks back (`b3FitFatBounds`), since the step's finalize only moves one its shape has left, so a
-  body that slowed down would keep the large one and its pairs. A fat AABB that changes is marked moved in place and the
-  trees refit after, as finalize does (moving each proxy, remove and insert, cost a tree descent per shape every frame a
-  large body falls). With no body marked nothing is visited; bounds grown by the last sweep then stay until their shapes
-  leave them.
+* Pairs: pair finding makes a pair once its fat AABBs overlap, so after it `b3World_Collide` looks for the others that
+  touch within `timeStep` and creates their contacts (a step phase of its own, `b3_stepSweepPairs`: a parallel-for over
+  the marked bodies' shapes, `b3SweepPairsTask`, then `b3CreatePairContacts`, which sorts the keys as pair finding
+  does). The fat AABBs and broad-phase trees are not changed. A pair of moving bodies closes by more than the
+  speculative distance only if one of the two moves (its velocity plus the step's gravity and applied force) more than
+  half of it away from any one shared motion (`b3SweepPairs::drift`, `b3ChooseSweepDrift`): the awake bodies' mean motion
+  where that leaves fewer of them fast, as with the pieces of a falling object, else half a step of gravity (capped below
+  half the distance), by which neither a resting body nor a still one is fast. The mean is not taken while a body sleeps
+  or a marked one is static. The fast shapes go in a temporary tree by their bounds over `timeStep`, which every marked
+  shape queries; a fast marked shape also queries a temporary tree of the slow, unmarked, non-static shapes, and a marked
+  shape that moves more than the whole distance, fast or not, queries the static tree. A candidate
+  is dropped if the fat AABBs overlap, the AABBs do not meet along the relative motion (`b3SweptOverlap`), the key is
+  in `pairSet`, the time of impact misses (`b3SweepContactShift`) or the usual pair filtering refuses it
+  (`b3ShouldCreatePair`). A static compound is queried for its children with the moving shape's bounds. A body's shapes
+  never pair, nor do two bodies of one sweep group (`b3Body_SetSweepGroup`: a number for bodies the application's own
+  filter keeps apart, recorded and in the snapshot with the body), and there may be thousands of either side by side, so
+  in the temporary trees each group, and each other marked body with several shapes, has a category bit its own searches
+  leave out (63 of them, the group of most marked bodies first; the rest share one). A single marked body with no
+  other shapes but static ones has no fast tree, and is not searched while no static shape is within its reach. Rotation
+  is left out, as in the sweep itself.
+* Until the step: the collide task of `b3World_Collide` keeps a contact whose fat AABBs do not overlap (with the sweep
+  on), and the step's destroys it, so a pair made this way does not outlive the step.
 * Points: in the narrow phase (`b3CollideTask`), a contact with a marked body whose bodies close by more than the
   speculative distance over the last `b3World_Collide`'s time step (`world->preCollideTime`, saved in the snapshot)
   and whose shape B is convex is `b3SweepContactShift`: the time of impact of B translated by the relative motion
@@ -278,7 +356,10 @@ falling at 12 m/s, 0.3 above a resting marked one, has points at separation 0.3 
 the sweep it has none; the swept contact is apart, and after the step both sink in alike with no begin or end event, the
 begin coming once the boxes overlap; a box passing 0.2 beside it gets no points; a box falling onto a mesh floor has
 points before the step too. `PreCollideSweepShrinkTest`: the falling box, stopped short of the marked one, loses its
-pair with it again. `PreCollideSweepManyMarkedTest`: more marked shapes than moving unmarked ones, so the pair is looked
-up from the marked side. `PreCollideSweepBounceTest`: a marked box dropped on the ground bounces as high as one in a
-world without the sweep (gravity 9.80665, so it reaches the ground in the last substep of a step).
+pair with it at the next step. `PreCollideSweepManyMarkedTest`: one unmarked box falling onto one of several marked
+ones. `PreCollideSweepGroupTest`: marked boxes falling together onto a static floor and, for one, a resting box.
+`PreCollideSweepNumberTest`: no points between two boxes of one sweep group, points between others. `PreCollideSweepPairsTest`: a fast marked box and a slow unmarked one, two fast marked boxes (one contact), and a
+fast marked box over a static compound (the child under it alone). `PreCollideSweepBounceTest`: a marked box dropped on
+the ground bounces as high as one in a world without the sweep (gravity 9.80665, so it reaches the ground in the last
+substep of a step).
 

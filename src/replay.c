@@ -1024,6 +1024,11 @@ static void b3RecDispatch_BodyEnablePreCollide( const b3RecArgs_BodyEnablePreCol
 	b3Body_EnablePreCollide( b3RecMakeBodyId( rdr, a->body ), a->flag );
 }
 
+static void b3RecDispatch_BodySetSweepGroup( const b3RecArgs_BodySetSweepGroup* a, b3RecReader* rdr )
+{
+	b3Body_SetSweepGroup( b3RecMakeBodyId( rdr, a->body ), a->group );
+}
+
 static void b3RecDispatch_BodyAllowFastRotation( const b3RecArgs_BodyAllowFastRotation* a, b3RecReader* rdr )
 {
 	b3Body_AllowFastRotation( b3RecMakeBodyId( rdr, a->body ), a->flag );

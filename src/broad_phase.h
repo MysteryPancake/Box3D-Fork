@@ -62,6 +62,13 @@ int b3BroadPhase_GetShapeIndex( b3BroadPhase* bp, int proxyKey );
 bool b3BeginPairs( b3World* world );
 void b3StageSelfPairs( b3World* world );
 void b3EndPairs( b3World* world );
+
+// The filtering every new pair goes through: same body, sensors, shape filters, joints and the custom filter. Safe from
+// several threads while the world is not written.
+bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB );
+
+// Sorts the pair keys of the workers' task contexts and creates their contacts.
+void b3CreatePairContacts( b3World* world );
 bool b3BroadPhase_TestOverlap( const b3BroadPhase* bp, int proxyKeyA, int proxyKeyB );
 
 void b3ValidateBroadPhase( const b3BroadPhase* bp );
